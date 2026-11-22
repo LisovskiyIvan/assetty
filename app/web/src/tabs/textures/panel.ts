@@ -57,6 +57,7 @@ export interface SidePanelCbs {
   onApplyShortcut(settings?: EncodeSettings): void;
   commitOverride(src: string, patch: TextureOverride): void;
   resetOverride(src: string, img: ImageInfo): void;
+  onExportTexture?(img: ImageInfo): void;
 }
 
 const b64DataUrl = (b64: string): string =>
@@ -542,11 +543,18 @@ export function renderSidePanel(
     overrideEditor(img, cbs),
   );
 
+  const exportBtn = el("button", {
+    text: t("tex.exportKtx2"),
+    disabled: encoding,
+    onclick: () => cbs.onExportTexture?.(img),
+  });
+
   const dryRun: Array<Node | string | null> = [
     el(
       "div",
       { class: "row" },
       encodeBtn,
+      exportBtn,
       (() => {
         if (!encoding) return null;
         const cancel = el("button", {

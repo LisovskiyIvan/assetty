@@ -73,6 +73,20 @@ export class App {
     return path;
   }
 
+  /** Native picker for a folder with textures. */
+  async pickFolderAndOpen(): Promise<string | null> {
+    try {
+      const res = await this.bridge.openFolderDialog(getRecentDirs()[0] ?? null);
+      if (!res.path) return null;
+      this.openSource(res.path);
+      window.dispatchEvent(new CustomEvent("assetty:select-tab", { detail: "textures" }));
+      return res.path;
+    } catch (err) {
+      toast(t("toast.openFailed", { message: errMessage(err) }), "error");
+      return null;
+    }
+  }
+
   /** Explicit open (Open…/⌘O): sets BOTH the optimize source and the view. */
   openSource(path: string): void {
     this.sourcePath = path;

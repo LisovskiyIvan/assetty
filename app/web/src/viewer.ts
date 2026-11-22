@@ -332,6 +332,9 @@ export class ViewerScene {
       });
       container.addAllToScene();
       this.loadedModel = true;
+      if (this.isTextureSession()) {
+        this.setPreviewShape("sphere");
+      }
       container.animationGroups.forEach((g) => g.stop());
       this.frameAll();
       this.forceResize();
@@ -339,6 +342,40 @@ export class ViewerScene {
     } finally {
       // A throw must not leave the spinner + dark pane stuck on.
       this.onProgress?.(null);
+      this.requestRender(30);
+    }
+  }
+
+  isTextureSession(): boolean {
+    return this.scene.meshes.some(
+      (m) => m.name.toLowerCase().includes("previewsphere") || m.name.toLowerCase().includes("spheremesh"),
+    );
+  }
+
+  setPreviewShape(shape: "sphere" | "cube" | "plane"): void {
+    for (const mesh of this.scene.meshes) {
+      const n = mesh.name.toLowerCase();
+      if (n.includes("sphere")) {
+        mesh.setEnabled(shape === "sphere");
+      } else if (n.includes("cube")) {
+        mesh.setEnabled(shape === "cube");
+      } else if (n.includes("plane")) {
+        mesh.setEnabled(shape === "plane");
+      }
+    }
+    this.requestRender(30);
+  }
+
+  setPreviewTexture(index: number): void {
+    if (!this.loadedModel) return;
+    const mat = this.scene.materials[index];
+    if (mat) {
+      for (const mesh of this.scene.meshes) {
+        const n = mesh.name.toLowerCase();
+        if (n.includes("sphere") || n.includes("cube") || n.includes("plane")) {
+          mesh.material = mat;
+        }
+      }
       this.requestRender(30);
     }
   }

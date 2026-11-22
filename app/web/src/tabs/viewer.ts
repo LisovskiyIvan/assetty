@@ -27,13 +27,32 @@ export function mountViewer(): TabHandle {
   const canvas = el("canvas", { id: "viewer-canvas" });
   const label = el("div", { class: "canvas-label", text: t("viewer.noFile") });
   const loading = el("div", { class: "loading", text: t("viewer.loading") });
+  const shapeToolbar = el("div", { class: "viewer-shape-toolbar" });
+  shapeToolbar.hidden = true;
+
+  const sphereBtn = el("button", { class: "active", text: t("viewer.shapeSphere") });
+  const cubeBtn = el("button", { text: t("viewer.shapeCube") });
+  const planeBtn = el("button", { text: t("viewer.shapePlane") });
+
+  function setShape(shape: "sphere" | "cube" | "plane"): void {
+    sphereBtn.classList.toggle("active", shape === "sphere");
+    cubeBtn.classList.toggle("active", shape === "cube");
+    planeBtn.classList.toggle("active", shape === "plane");
+    viewer?.setPreviewShape(shape);
+  }
+
+  sphereBtn.onclick = () => setShape("sphere");
+  cubeBtn.onclick = () => setShape("cube");
+  planeBtn.onclick = () => setShape("plane");
+  shapeToolbar.append(sphereBtn, cubeBtn, planeBtn);
+
   const openHint = emptyState(t("viewer.openHint"), {
     label: t("common.open"),
     onClick: () => void app.pickAndOpen(),
   });
   openHint.classList.add("overlay");
   openHint.hidden = true;
-  wrap.append(canvas, label, loading, openHint);
+  wrap.append(canvas, label, loading, shapeToolbar, openHint);
   main.append(wrap);
   root.append(main);
 
@@ -49,6 +68,9 @@ export function mountViewer(): TabHandle {
   /** Re-renders visible strings in the active language (no reload). */
   function syncStrings(): void {
     loading.textContent = t("viewer.loading");
+    sphereBtn.textContent = t("viewer.shapeSphere");
+    cubeBtn.textContent = t("viewer.shapeCube");
+    planeBtn.textContent = t("viewer.shapePlane");
     const text = openHint.querySelector(".empty-state-text");
     if (text) text.textContent = t("viewer.openHint");
     const btn = openHint.querySelector("button");
@@ -68,6 +90,9 @@ export function mountViewer(): TabHandle {
         if (stale()) return;
         await v.loadBase64(b64, modelExt(path));
         if (stale()) return;
+        const isTex = v.isTextureSession();
+        shapeToolbar.hidden = !isTex;
+        if (isTex) setShape("sphere");
         // Successful viewer model load: the shell opens the inspector.
         // (Demo and failed loads stay quiet.)
         window.dispatchEvent(new CustomEvent("assetty:viewer-loaded"));

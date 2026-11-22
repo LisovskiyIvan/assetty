@@ -140,6 +140,11 @@ pub const Backend = struct {
         return self.openDialogImpl(call.arena, dir);
     }
 
+    /// Native open panel for picking a folder of textures: `{"path":"<abs>"}`.
+    pub fn openFolderDialog(self: *Backend, call: *Call, dir: ?[]const u8) !json.Raw {
+        return self.openFolderDialogImpl(call.arena, dir);
+    }
+
     /// Drains OS document-open requests only after the page is ready.
     pub fn pendingOpenFiles(self: *Backend, call: *Call) !json.Raw {
         return self.pendingOpenFilesImpl(call.arena);
@@ -166,6 +171,21 @@ pub const Backend = struct {
     /// stall the UI for a beat.
     pub fn dropFile(self: *Backend, call: *Call, name: []const u8, b64: []const u8) !json.Raw {
         return self.dropFileImpl(call.arena, name, b64);
+    }
+
+    /// Packages multiple dropped textures into a synthetic GLB preview session: `{"path":"<abs>"}`.
+    pub fn dropTextures(self: *Backend, call: *Call, payload_json: []const u8) !json.Raw {
+        return self.dropTexturesImpl(call.arena, payload_json);
+    }
+
+    /// Exports a single image from a model/session to KTX2: `{"ok":true,"path":"..."}`.
+    pub fn exportTexture(self: *Backend, call: *Call, path: []const u8, index: u32, target_path: []const u8, settings: ?[]const u8) !json.Raw {
+        return self.exportTextureImpl(call.arena, path, index, target_path, settings);
+    }
+
+    /// Exports all images from a model/session to a target directory as KTX2: `{"ok":true,"count":N,"paths":[...]}`.
+    pub fn exportAllTextures(self: *Backend, call: *Call, path: []const u8, target_dir: []const u8, settings: ?[]const u8) !json.Raw {
+        return self.exportAllTexturesImpl(call.arena, path, target_dir, settings);
     }
 
     /// Native save panel: `{"path":"<abs>"}` on a pick, `{"path":null}` on
@@ -451,6 +471,14 @@ pub const Backend = struct {
 
     // ---- implementations --------------------------------------------------
 
+    fn isImageExtension(name: []const u8) bool {
+        const exts = [_][]const u8{ ".png", ".jpg", ".jpeg", ".webp", ".ktx2" };
+        inline for (exts) |ext| {
+            if (std.ascii.endsWithIgnoreCase(name, ext)) return true;
+        }
+        return false;
+    }
+
     fn openDialogImpl(self: *Backend, a: std.mem.Allocator, dir: ?[]const u8) !json.Raw {
         // nanoui's dialog module owns the NSOpenPanel: NSOpenPanel on macOS,
         // the desktop portal on Linux, the common item dialog on Windows. It
@@ -458,15 +486,210 @@ pub const Backend = struct {
         // `directory` seeds the panel's starting folder when non-empty.
         const start = self.resolveOpenDir(dir);
         const selected = nanoui.dialog.open(self.gpa, .{
-            .title = "Open model",
+            .title = "Open model or textures",
             .directory = start orelse "",
-            .extensions = &.{ "glb", "gltf" },
+            .extensions = &.{ "glb", "gltf", "png", "jpg", "jpeg", "webp", "ktx2" },
+            .multiple = true,
         }) catch null;
         defer {
             if (selected) |p| nanoui.dialog.freePaths(self.gpa, p);
         }
-        const picked: ?[]const u8 = if (selected) |p| (if (p.len > 0) p[0] else null) else null;
-        return pathResultRaw(a, picked);
+        if (selected == null or selected.?.len == 0) return pathResultRaw(a, null);
+        const picked_paths = selected.?;
+        if (picked_paths.len == 1 and (std.ascii.endsWithIgnoreCase(picked_paths[0], ".glb") or std.ascii.endsWithIgnoreCase(picked_paths[0], ".gltf"))) {
+            return pathResultRaw(a, picked_paths[0]);
+        }
+        return self.createTextureSessionFromPaths(a, picked_paths);
+    }
+
+    fn openFolderDialogImpl(self: *Backend, a: std.mem.Allocator, dir: ?[]const u8) !json.Raw {
+        const start = self.resolveOpenDir(dir);
+        const selected = nanoui.dialog.open(self.gpa, .{
+            .title = "Open texture folder",
+            .directory = start orelse "",
+            .directories = true,
+            .files = false,
+        }) catch null;
+        defer {
+            if (selected) |p| nanoui.dialog.freePaths(self.gpa, p);
+        }
+        if (selected == null or selected.?.len == 0) return pathResultRaw(a, null);
+        return self.createTextureSessionFromFolder(a, selected.?[0]);
+    }
+
+    fn createTextureSessionFromPaths(self: *Backend, a: std.mem.Allocator, paths_list: []const []const u8) !json.Raw {
+        var images: std.ArrayList(core.synthetic.ImageEntry) = .empty;
+        defer images.deinit(a);
+
+        for (paths_list) |p| {
+            if (!isImageExtension(p)) continue;
+            const data = std.Io.Dir.cwd().readFileAlloc(self.io, p, a, .limited(max_load_bytes)) catch continue;
+            const basename = std.fs.path.basename(p);
+            try images.append(a, .{ .name = basename, .data = data });
+        }
+
+        if (images.items.len == 0) {
+            return json.errorRaw(a, "no supported textures found in selection", .{});
+        }
+
+        return self.saveTextureSessionGlb(a, images.items);
+    }
+
+    fn createTextureSessionFromFolder(self: *Backend, a: std.mem.Allocator, folder: []const u8) !json.Raw {
+        var images: std.ArrayList(core.synthetic.ImageEntry) = .empty;
+        defer images.deinit(a);
+
+        var d = std.Io.Dir.cwd().openDir(self.io, folder, .{ .iterate = true }) catch |err|
+            return json.errorRaw(a, "open dir {s}: {s}", .{ folder, @errorName(err) });
+        defer d.close(self.io);
+
+        var it = d.iterate();
+        while (it.next(self.io) catch null) |e| {
+            if (e.kind != .file and e.kind != .sym_link) continue;
+            if (!isImageExtension(e.name)) continue;
+            const file_path = try std.fs.path.join(a, &.{ folder, e.name });
+            const data = std.Io.Dir.cwd().readFileAlloc(self.io, file_path, a, .limited(max_load_bytes)) catch continue;
+            try images.append(a, .{ .name = try a.dupe(u8, e.name), .data = data });
+        }
+
+        if (images.items.len == 0) {
+            return json.errorRaw(a, "no supported images found in folder: {s}", .{folder});
+        }
+
+        return self.saveTextureSessionGlb(a, images.items);
+    }
+
+    fn saveTextureSessionGlb(self: *Backend, a: std.mem.Allocator, images: []const core.synthetic.ImageEntry) !json.Raw {
+        const glb = core.synthetic.buildGlb(a, images) catch |err|
+            return json.errorRaw(a, "build glb: {s}", .{@errorName(err)});
+
+        const nanos: u64 = @intCast(@max(0, std.Io.Clock.real.now(self.io).nanoseconds));
+        const rel = try std.fmt.allocPrint(
+            a,
+            "{s}/drops/{d}_textures.glb",
+            .{ paths.output_dir, @divTrunc(nanos, std.time.ns_per_ms) },
+        );
+        const parent = std.fs.path.dirname(rel) orelse return json.errorRaw(a, "bad session path", .{});
+        std.Io.Dir.cwd().createDirPath(self.io, parent) catch |err|
+            return json.errorRaw(a, "drops dir: {s}", .{@errorName(err)});
+        std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = rel, .data = glb }) catch |err|
+            return json.errorRaw(a, "{s}: {s}", .{ rel, @errorName(err) });
+        const abs = std.Io.Dir.cwd().realPathFileAlloc(self.io, rel, a) catch |err|
+            return json.errorRaw(a, "{s}: {s}", .{ rel, @errorName(err) });
+        return pathResultRaw(a, abs);
+    }
+
+    const DroppedItem = struct { name: []const u8, b64: []const u8 };
+
+    fn dropTexturesImpl(self: *Backend, a: std.mem.Allocator, payload_json: []const u8) !json.Raw {
+        const Parsed = struct {
+            files: []const DroppedItem,
+        };
+        if (std.json.parseFromSlice(Parsed, a, payload_json, .{ .ignore_unknown_fields = true })) |parsed| {
+            return self.buildSessionFromDroppedItems(a, parsed.value.files);
+        } else |_| {
+            if (std.json.parseFromSlice([]const DroppedItem, a, payload_json, .{ .ignore_unknown_fields = true })) |parsed_arr| {
+                return self.buildSessionFromDroppedItems(a, parsed_arr.value);
+            } else |err| {
+                return json.errorRaw(a, "invalid dropTextures payload: {s}", .{@errorName(err)});
+            }
+        }
+    }
+
+    fn buildSessionFromDroppedItems(self: *Backend, a: std.mem.Allocator, items: []const DroppedItem) !json.Raw {
+        var images: std.ArrayList(core.synthetic.ImageEntry) = .empty;
+        defer images.deinit(a);
+
+        for (items) |item| {
+            const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(item.b64) catch continue;
+            const bytes = a.alloc(u8, decoded_len) catch continue;
+            std.base64.standard.Decoder.decode(bytes, item.b64) catch continue;
+            const safe_name = sanitizeDropName(a, item.name) catch item.name;
+            try images.append(a, .{ .name = safe_name, .data = bytes });
+        }
+
+        if (images.items.len == 0) {
+            return json.errorRaw(a, "no valid images in drop", .{});
+        }
+
+        return self.saveTextureSessionGlb(a, images.items);
+    }
+
+    fn exportTextureImpl(
+        self: *Backend,
+        a: std.mem.Allocator,
+        path: []const u8,
+        index: u32,
+        target_path: []const u8,
+        settings_text: ?[]const u8,
+    ) !json.Raw {
+        var loaded = core.parse.loadFile(self.io, a, path) catch |err|
+            return json.errorRaw(a, "{s}: {s}", .{ path, @errorName(err) });
+        defer loaded.deinit();
+        if (index >= loaded.asset.images.len)
+            return json.errorRaw(a, "image {d} out of range", .{index});
+
+        const ov = parseEncodeOverride(a, settings_text);
+        const enc = encodeImage(a, loaded.asset.images[index], index, ov) catch |err|
+            return json.errorRaw(a, "encode {d}: {s}", .{ index, @errorName(err) });
+        const e = enc orelse return json.errorRaw(a, "image {d} cannot be encoded", .{index});
+
+        if (std.fs.path.dirname(target_path)) |p| {
+            std.Io.Dir.cwd().createDirPath(self.io, p) catch {};
+        }
+
+        std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = target_path, .data = e.ktx2_bytes }) catch |err|
+            return json.errorRaw(a, "write {s}: {s}", .{ target_path, @errorName(err) });
+
+        var aw: std.Io.Writer.Allocating = .init(a);
+        try aw.writer.print("{{\"ok\":true,\"path\":", .{});
+        try json.jsonStr(&aw.writer, target_path);
+        try aw.writer.print(",\"bytes\":{d},\"width\":{d},\"height\":{d}}}", .{ e.ktx2_bytes.len, e.result.width, e.result.height });
+        return json.raw(try aw.toOwnedSlice());
+    }
+
+    fn exportAllTexturesImpl(
+        self: *Backend,
+        a: std.mem.Allocator,
+        path: []const u8,
+        target_dir: []const u8,
+        settings_text: ?[]const u8,
+    ) !json.Raw {
+        var loaded = core.parse.loadFile(self.io, a, path) catch |err|
+            return json.errorRaw(a, "{s}: {s}", .{ path, @errorName(err) });
+        defer loaded.deinit();
+
+        std.Io.Dir.cwd().createDirPath(self.io, target_dir) catch |err|
+            return json.errorRaw(a, "create dir {s}: {s}", .{ target_dir, @errorName(err) });
+
+        const ov = parseEncodeOverride(a, settings_text);
+
+        var aw: std.Io.Writer.Allocating = .init(a);
+        var files_arr: std.ArrayList([]const u8) = .empty;
+        defer files_arr.deinit(a);
+
+        for (loaded.asset.images, 0..) |img, idx| {
+            const enc = encodeImage(a, img, @intCast(idx), ov) catch continue;
+            const e = enc orelse continue;
+
+            const stem: []const u8 = if (img.name) |n| std.fs.path.stem(n) else try std.fmt.allocPrint(a, "image_{d}", .{idx});
+            const filename = try std.fmt.allocPrint(a, "{s}.ktx2", .{stem});
+            const full_path = try std.fs.path.join(a, &.{ target_dir, filename });
+
+            std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = full_path, .data = e.ktx2_bytes }) catch continue;
+            try files_arr.append(a, full_path);
+        }
+
+        try aw.writer.writeAll("{\"ok\":true,\"count\":");
+        try aw.writer.print("{d},\"dir\":", .{files_arr.items.len});
+        try json.jsonStr(&aw.writer, target_dir);
+        try aw.writer.writeAll(",\"paths\":[");
+        for (files_arr.items, 0..) |p, i| {
+            if (i > 0) try aw.writer.writeByte(',');
+            try json.jsonStr(&aw.writer, p);
+        }
+        try aw.writer.writeAll("]}");
+        return json.raw(try aw.toOwnedSlice());
     }
 
     /// Validates a starting directory for the open panel: the trimmed `dir`
@@ -2598,6 +2821,7 @@ const EncodedPixels = struct {
     quality: u8,
     max_size: u32,
     generate_mips: bool,
+    ktx2_bytes: []u8 = &.{},
 };
 
 /// Decode image `idx` to RGBA, encode to KTX2, decode back, measure PSNR.
@@ -2660,6 +2884,7 @@ fn encodeImage(a: std.mem.Allocator, img: core.model.Image, idx: u32, ov: Encode
         .quality = opts.quality,
         .max_size = req_max,
         .generate_mips = opts.generate_mips,
+        .ktx2_bytes = out.ktx2,
     };
 }
 
@@ -4918,4 +5143,29 @@ test "done event payloads carry the documented shapes" {
         "{\"ok\":false,\"error\":\"source and destination are the same file\"}",
         exp_err_w.buffered(),
     );
+}
+
+test "texture session and export" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = testBackend();
+
+    const tiny_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const payload = try std.fmt.allocPrint(a, "[{{\"name\":\"test.png\",\"b64\":\"{s}\"}}]", .{tiny_png});
+
+    const res = try b.dropTexturesImpl(a, payload);
+    try testing.expect(std.mem.indexOf(u8, res.text, "\"path\":") != null);
+
+    const parsed = try std.json.parseFromSlice(struct { path: []const u8 }, a, res.text, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+
+    const out_ktx = ".zig-cache/test_export.ktx2";
+    defer std.Io.Dir.cwd().deleteFile(testing.io, out_ktx) catch {};
+
+    const exp_res = try b.exportTextureImpl(a, parsed.value.path, 0, out_ktx, null);
+    try testing.expect(std.mem.indexOf(u8, exp_res.text, "\"ok\":true") != null);
+
+    const stat = try std.Io.Dir.cwd().statFile(testing.io, out_ktx, .{});
+    try testing.expect(stat.size > 0);
 }

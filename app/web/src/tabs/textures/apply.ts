@@ -44,6 +44,21 @@ export interface ApplyBarNodes {
 
 export function buildApplyBar(): ApplyBarNodes {
   const applyBtn = el("button", { class: "primary", text: t("tex.apply") });
+  const exportAllBtn = el("button", { text: t("tex.exportAllKtx2") });
+  exportAllBtn.onclick = async () => {
+    const src = app.viewPath ?? app.sourcePath;
+    if (!src) return;
+    const dirRes = await app.bridge.openFolderDialog();
+    if (!dirRes.path) return;
+    try {
+      notify(t("job.running"), "info");
+      const res = await app.bridge.exportAllTextures(src, dirRes.path);
+      notify(t("tex.exportedAll", { count: String(res.count), dir: res.dir }), "ok");
+    } catch (err) {
+      notify(t("drop.failed", { message: errMessage(err) }), "error");
+    }
+  };
+
   const applyCancel = el("button", {
     text: t("common.cancel"),
     title: t("job.cancelTitle"),
@@ -67,7 +82,7 @@ export function buildApplyBar(): ApplyBarNodes {
     "div",
     { class: "panel-body" },
     applyHint,
-    el("div", { class: "row" }, applyBtn, applyCancel, applyParams),
+    el("div", { class: "row" }, applyBtn, exportAllBtn, applyCancel, applyParams),
     applyBlockHint,
     applySubLine,
     applyActs,

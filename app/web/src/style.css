@@ -2100,3 +2100,38 @@ tr.skipped td {
 .step-image .mark {
   color: var(--text-dim);
 }
+
+/* --- viewer texture session shape toolbar --- */
+.viewer-shape-toolbar {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  display: flex;
+  gap: 4px;
+  background: var(--bg-card);
+  padding: 4px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  z-index: 10;
+}
+
+.viewer-shape-toolbar button {
+  padding: 4px 10px;
+  font-size: 11px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.viewer-shape-toolbar button:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.viewer-shape-toolbar button.active {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+}

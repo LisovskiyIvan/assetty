@@ -21,7 +21,7 @@ pub const max_pending: usize = 16;
 
 /// Extensions the viewer opens (matched case-insensitively). A `.gltf` is
 /// resolved against its own directory by the backend before preview.
-pub const supported_exts = [_][]const u8{ ".glb", ".gltf" };
+pub const supported_exts = [_][]const u8{ ".glb", ".gltf", ".png", ".jpg", ".jpeg", ".webp", ".ktx2" };
 
 var queue: std.ArrayList([]u8) = .empty;
 var queue_gpa: ?std.mem.Allocator = null;

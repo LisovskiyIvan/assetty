@@ -28,6 +28,10 @@ const METHOD_NAMES = [
   "updateCheck",
   "updateApply",
   "dropFile",
+  "dropTextures",
+  "exportTexture",
+  "exportAllTextures",
+  "openFolderDialog",
   "openDialogAt",
   "listDir",
 ] as const;

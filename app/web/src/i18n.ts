@@ -58,6 +58,7 @@ const en: Dict = {
   "topbar.noRecentDirs": "no recent folders",
   "topbar.recentLoading": "loading…",
   "topbar.noModelsInDir": "no models here",
+  "topbar.openFolder": "Open texture folder…",
 
   // common
   "common.open": "Open…",
@@ -111,6 +112,9 @@ const en: Dict = {
   "viewer.webglFail": "WebGL unavailable: {reason}",
   "viewer.openHint": "Open a model first (⌘O)",
   "viewer.noSourceHint": "No source model — open one (⌘O) or use as source",
+  "viewer.shapeSphere": "Sphere",
+  "viewer.shapeCube": "Cube",
+  "viewer.shapePlane": "Plane",
 
   // optimize tab
   "opt.original": "original",
@@ -264,6 +268,10 @@ const en: Dict = {
     "Preview = dry run. The model file is not modified. To write KTX2 into a new file use Apply to model.",
   "tex.apply": "Apply to model…",
   "tex.applying": "Applying…",
+  "tex.exportKtx2": "Export KTX2…",
+  "tex.exportAllKtx2": "Export all KTX2…",
+  "tex.exported": "Exported {name} ({size})",
+  "tex.exportedAll": "Exported {count} textures to {dir}",
   "tex.encodeBtn": "Preview KTX2",
   "tex.previewActs": "preview acts on view: {name}",
   "tex.applyActs": "apply acts on source: {name}",
@@ -454,7 +462,8 @@ const en: Dict = {
   // drag & drop open
   "drop.dropToOpen": "Drop to open",
   "drop.opening": "Opening {name}…",
-  "drop.badExt": "{name} is not a model (.glb/.gltf only)",
+  "drop.openingTextures": "Opening {count} textures…",
+  "drop.badExt": "{name} is not a supported file (.glb, .gltf or images only)",
   "drop.failed": "drop failed: {message}",
 
   // background texture progress ("texture 3/7")
@@ -566,6 +575,7 @@ const ru: Dict = {
   "topbar.noRecentDirs": "нет недавних папок",
   "topbar.recentLoading": "загрузка…",
   "topbar.noModelsInDir": "моделей нет",
+  "topbar.openFolder": "Открыть папку текстур…",
 
   "common.open": "Открыть…",
   "common.cancel": "Отмена",
@@ -616,6 +626,9 @@ const ru: Dict = {
   "viewer.webglFail": "WebGL недоступен: {reason}",
   "viewer.openHint": "Сначала откройте модель (⌘O)",
   "viewer.noSourceHint": "Нет исходной модели — откройте её (⌘O) или назначьте источником",
+  "viewer.shapeSphere": "Сфера",
+  "viewer.shapeCube": "Куб",
+  "viewer.shapePlane": "Плоскость",
 
   "opt.original": "оригинал",
   "opt.optimized": "результат",
@@ -768,6 +781,10 @@ const ru: Dict = {
     "Превью — холостой прогон. Файл модели не меняется. Чтобы записать KTX2 в новый файл, используйте «Применить к модели».",
   "tex.apply": "Применить к модели…",
   "tex.applying": "Применение…",
+  "tex.exportKtx2": "Экспорт KTX2…",
+  "tex.exportAllKtx2": "Экспорт всех KTX2…",
+  "tex.exported": "Экспортировано {name} ({size})",
+  "tex.exportedAll": "Экспортировано {count} текстур в {dir}",
   "tex.encodeBtn": "Предпросмотр KTX2",
   "tex.previewActs": "превью смотрит вид: {name}",
   "tex.applyActs": "применение читает источник: {name}",
@@ -953,7 +970,8 @@ const ru: Dict = {
 
   "drop.dropToOpen": "Отпустите, чтобы открыть",
   "drop.opening": "Открытие {name}…",
-  "drop.badExt": "{name} — не модель (только .glb/.gltf)",
+  "drop.openingTextures": "Открытие {count} текстур…",
+  "drop.badExt": "{name} — неподдерживаемый формат (только .glb, .gltf или изображения)",
   "drop.failed": "ошибка сброса: {message}",
 
   "progress.texture": "текстура {done}/{total}",

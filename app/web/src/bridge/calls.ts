@@ -465,6 +465,73 @@ export class Bridge {
     return { path: p == null || String(p).trim() === "" ? null : String(p) };
   }
 
+  /**
+   * Bundles dropped textures into a synthetic GLB preview session.
+   */
+  async dropTextures(files: Array<{ name: string; b64: string }>): Promise<OpenDialogResult> {
+    if (!this.live) {
+      toast(t("toast.runViaBinary"), "error");
+      return { path: "/demo/DamagedHelmet.glb" };
+    }
+    if (!this.native || !this.native.methods.includes("dropTextures")) {
+      throw new Error("backend has no dropTextures()");
+    }
+    const res = parseMaybeJson(await this.raw("dropTextures", [JSON.stringify({ files })]));
+    if (res == null) return { path: null };
+    if (typeof res === "string") return { path: res.trim() || null };
+    const obj = asRecord(res);
+    const p = obj.path ?? obj.file;
+    return { path: p == null || String(p).trim() === "" ? null : String(p) };
+  }
+
+  /**
+   * Opens native folder picker to select a directory with textures.
+   */
+  async openFolderDialog(dir?: string | null): Promise<OpenDialogResult> {
+    if (!this.live) {
+      toast(t("toast.runViaBinary"), "error");
+      return { path: null };
+    }
+    if (!this.native || !this.native.methods.includes("openFolderDialog")) {
+      throw new Error("backend has no openFolderDialog()");
+    }
+    const res = parseMaybeJson(await this.raw("openFolderDialog", [dir ?? null]));
+    if (res == null) return { path: null };
+    if (typeof res === "string") return { path: res.trim() || null };
+    const obj = asRecord(res);
+    const p = obj.path ?? obj.file;
+    return { path: p == null || String(p).trim() === "" ? null : String(p) };
+  }
+
+  /**
+   * Exports an individual texture from the loaded session/model as KTX2.
+   */
+  async exportTexture(path: string, index: number, targetPath: string, settings?: string): Promise<{ ok: boolean; path: string; bytes: number }> {
+    if (!this.live) throw new Error("not live");
+    const raw = await this.raw("exportTexture", [path, index, targetPath, settings ?? null]);
+    const res = parseMaybeJson(raw);
+    const obj = asRecord(res);
+    if (!obj.ok) throw new Error(String(obj.error ?? "export failed"));
+    return { ok: true, path: String(obj.path), bytes: Number(obj.bytes ?? 0) };
+  }
+
+  /**
+   * Batch exports all textures from the loaded session/model to a folder.
+   */
+  async exportAllTextures(path: string, targetDir: string, settings?: string): Promise<{ ok: boolean; count: number; dir: string; paths: string[] }> {
+    if (!this.live) throw new Error("not live");
+    const raw = await this.raw("exportAllTextures", [path, targetDir, settings ?? null]);
+    const res = parseMaybeJson(raw);
+    const obj = asRecord(res);
+    if (!obj.ok) throw new Error(String(obj.error ?? "export failed"));
+    return {
+      ok: true,
+      count: Number(obj.count ?? 0),
+      dir: String(obj.dir ?? targetDir),
+      paths: Array.isArray(obj.paths) ? obj.paths.map(String) : [],
+    };
+  }
+
   /** Lists directory entries (absolute paths) seeded for the recent-dirs menu. */
   async listDir(dir: string): Promise<string[]> {
     if (!this.live) return [];

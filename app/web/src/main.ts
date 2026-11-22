@@ -113,6 +113,17 @@ async function toggleRecentMenu(): Promise<void> {
 
 async function renderRecentMenu(): Promise<void> {
   clear(recentMenu);
+  const openFolderBtn = el("button", {
+    class: "recent-dir font-bold",
+    text: `📁 ${t("topbar.openFolder")}`,
+    onclick: (ev: Event) => {
+      ev.stopPropagation();
+      closeRecentMenu();
+      void app.pickFolderAndOpen();
+    },
+  });
+  recentMenu.append(openFolderBtn);
+
   // Generation counter: a re-render replaces every row, so a late listDir
   // reply from a previous generation must not append to a detached node.
   const gen = ++recentMenuGen;
@@ -206,6 +217,10 @@ function isModelName(name: string): boolean {
   return /\.(glb|gltf)$/i.test(name);
 }
 
+function isImageName(name: string): boolean {
+  return /\.(png|jpg|jpeg|webp|ktx2)$/i.test(name);
+}
+
 function bytesToB64(bytes: Uint8Array): string {
   let bin = "";
   const CHUNK = 0x8000;
@@ -250,7 +265,28 @@ window.addEventListener("dragleave", (ev) => {
   dragDepth = Math.max(0, dragDepth - 1);
   if (dragDepth === 0) dropOverlay.hidden = true;
 });
-window.addEventListener("drop", (ev) => {
+
+async function scanEntry(entry: any, outFiles: File[]): Promise<void> {
+  if (entry.isFile) {
+    const file = await new Promise<File>((resolve, reject) => entry.file(resolve, reject));
+    if (isModelName(file.name) || isImageName(file.name)) {
+      outFiles.push(file);
+    }
+  } else if (entry.isDirectory) {
+    const reader = entry.createReader();
+    const readBatch = (): Promise<any[]> =>
+      new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+    let batch: any[];
+    do {
+      batch = await readBatch();
+      for (const child of batch) {
+        await scanEntry(child, outFiles);
+      }
+    } while (batch && batch.length > 0);
+  }
+}
+
+window.addEventListener("drop", async (ev) => {
   if (!hasFilesTransfer(ev)) {
     dragDepth = 0;
     dropOverlay.hidden = true;
@@ -259,10 +295,87 @@ window.addEventListener("drop", (ev) => {
   ev.preventDefault();
   dragDepth = 0;
   dropOverlay.hidden = true;
-  const files = ev.dataTransfer?.files;
-  if (!files || files.length === 0) return;
-  void handleDroppedFile(files[0]);
+
+  const items = ev.dataTransfer?.items;
+  const filesList = ev.dataTransfer?.files;
+  const collected: File[] = [];
+
+  if (items && items.length > 0) {
+    const entries: any[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const entry = (items[i] as any).webkitGetAsEntry?.();
+      if (entry) entries.push(entry);
+    }
+    if (entries.length > 0) {
+      for (const entry of entries) {
+        await scanEntry(entry, collected);
+      }
+    }
+  }
+
+  if (collected.length === 0 && filesList && filesList.length > 0) {
+    for (let i = 0; i < filesList.length; i++) {
+      const f = filesList[i];
+      if (isModelName(f.name) || isImageName(f.name)) {
+        collected.push(f);
+      }
+    }
+  }
+
+  if (collected.length === 0) {
+    if (filesList && filesList.length > 0) {
+      notify(t("drop.badExt", { name: filesList[0].name }), "error");
+    }
+    return;
+  }
+
+  const modelFile = collected.find((f) => isModelName(f.name));
+  const imageFiles = collected.filter((f) => isImageName(f.name));
+
+  if (modelFile && imageFiles.length === 0) {
+    void handleDroppedFile(modelFile);
+    return;
+  }
+
+  if (imageFiles.length > 0) {
+    void handleDroppedImages(imageFiles);
+    return;
+  }
+
+  if (modelFile) {
+    void handleDroppedFile(modelFile);
+  }
 });
+
+async function handleDroppedImages(files: File[]): Promise<void> {
+  const count = files.length;
+  notify(t("drop.openingTextures", { count: String(count) }), "info");
+
+  try {
+    let totalSize = 0;
+    for (const f of files) totalSize += f.size;
+    if (totalSize > 128 * 1024 * 1024) {
+      notify(t("drop.failed", { message: `Total size too large (${fmtBytes(totalSize)})` }), "error");
+      return;
+    }
+
+    const payload: Array<{ name: string; b64: string }> = [];
+    for (const f of files) {
+      const buf = await f.arrayBuffer();
+      payload.push({
+        name: f.name,
+        b64: bytesToB64(new Uint8Array(buf)),
+      });
+    }
+
+    const res = await app.bridge.dropTextures(payload);
+    if (!res.path) return;
+    app.openSource(res.path);
+    selectTab("textures");
+  } catch (err) {
+    notify(t("drop.failed", { message: errMessage(err) }), "error");
+  }
+}
 
 async function handleDroppedFile(file: File): Promise<void> {
   if (!isModelName(file.name)) {

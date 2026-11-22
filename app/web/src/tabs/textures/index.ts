@@ -141,6 +141,26 @@ export function mountTextures(): TabHandle {
           renderSide();
           applyFlow.sync();
         },
+        onExportTexture: async (img: ImageInfo) => {
+          const src = app.viewPath ?? app.sourcePath;
+          if (!src) return;
+          const stem = (img.name ?? `texture_${img.index}`).replace(/\.[^/.]+$/, "");
+          const saveRes = await app.bridge.pickSavePath(`${stem}.ktx2`);
+          if (!saveRes.path) return;
+          try {
+            const eff = effectiveFor(img);
+            const res = await app.bridge.exportTexture(src, img.index, saveRes.path, JSON.stringify(eff));
+            notify(
+              t("tex.exported", {
+                name: saveRes.path.split(/[/\\]/).pop() ?? saveRes.path,
+                size: fmtBytes(res.bytes),
+              }),
+              "ok",
+            );
+          } catch (err) {
+            notify(t("drop.failed", { message: errMessage(err) }), "error");
+          }
+        },
       },
       compares,
     );
@@ -227,6 +247,9 @@ export function mountTextures(): TabHandle {
 
   function selectImage(index: number): void {
     selected = index;
+    if (app.viewer) {
+      app.viewer.setPreviewTexture(index);
+    }
     previewSeq.bump(); // cancel any in-flight preview from the previous row
     preview = null;
     previewing = null;
