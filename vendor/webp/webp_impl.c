@@ -1,4 +1,4 @@
-// assetty WebP decode bridge (libwebp v1.4.0, decoder-only vendored subset).
+// assetty WebP decode bridge (libwebp v1.6.0, decoder-only vendored subset).
 //
 // The vendored tree keeps upstream layout (`src/dec`, `src/dsp`, `src/utils`,
 // `src/webp`) so `#include "src/..."` lines work untouched with

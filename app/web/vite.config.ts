@@ -14,13 +14,28 @@ export default defineConfig({
     assetsInlineLimit: 4096,
     chunkSizeWarningLimit: 600,
     emptyOutDir: true,
-    rollupOptions: {
+    rolldownOptions: {
       output: {
-        manualChunks: {
-          "babylon-core": ["@babylonjs/core"],
-          "babylon-loaders": ["@babylonjs/loaders"],
-          "babylon-inspector": ["@babylonjs/inspector"],
+        codeSplitting: {
+          groups: [
+            {
+              name: "babylon-core",
+              test: /node_modules[\\/]@babylonjs[\\/]core[\\/]/,
+              priority: 3,
+            },
+            {
+              name: "babylon-loaders",
+              test: /node_modules[\\/]@babylonjs[\\/]loaders[\\/]/,
+              priority: 2,
+            },
+            {
+              name: "babylon-inspector",
+              test: /node_modules[\\/]@babylonjs[\\/]inspector[\\/]/,
+              priority: 2,
+            },
+          ],
         },
+        comments: { legal: false },
       },
     },
   },
@@ -30,8 +45,5 @@ export default defineConfig({
   },
   preview: {
     port: 5179,
-  },
-  esbuild: {
-    legalComments: "none",
   },
 });

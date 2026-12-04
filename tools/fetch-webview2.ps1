@@ -18,7 +18,7 @@
 # nothing else under TEMP is touched.
 
 param(
-  [string]$Version = "1.0.4314.35",
+  [string]$Version = "1.0.4370.26",
   [ValidateSet("x64", "x86", "arm64")]
   [string]$Arch = "x64",
   [string]$OutDir = "",

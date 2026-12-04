@@ -1,5 +1,6 @@
-basis_universal v1_60 (tag v1_60)
-https://github.com/BinomialLLC/basis_universal/releases/tag/v1_60
-vendored subset: encoder/ (minus basisu_tool.cpp), transcoder/, zstd/
+basis_universal v2_50 (tag v2_50, commit 9bebe16)
+https://github.com/BinomialLLC/basis_universal/releases/tag/v2_50
+vendored subset: encoder/ (minus basisu_tool.cpp + wasm API), transcoder/, zstd/
+zstd: upstream v2_50 amalgamation 1.5.7 (no official 1.6.0 amalgamation substituted)
 wrapper: basisu_wrapper.h / basisu_wrapper.cpp (extern "C", RGBA8 <-> KTX2)
-build flags used by basset: -std=c++17 -O2 -w -DBASISU_SUPPORT_OPENCL=1 (macOS links OpenCL.framework; runtime OpenCL is never enabled)
+build flags used by basset: -std=c++17 -O3 -DNDEBUG -w -fno-strict-aliasing -DBASISD_SUPPORT_KTX2=1 -DBASISD_SUPPORT_KTX2_ZSTD=1 -DBASISU_SUPPORT_ASTCENC=0 -DBASISU_DISABLE_ANDROID_ASTC_DECOMP=0 -DBASISU_SUPPORT_OPENCL=1/0 (1 on macOS, 0 elsewhere; macOS links OpenCL.framework, runtime OpenCL is never enabled)

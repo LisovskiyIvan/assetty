@@ -16,10 +16,10 @@ jobs:
   frontend:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
       - run: bun install
         working-directory: app/web
       # FluentUI (inspector peers) bloats the rollup graph — bigger heap.
@@ -27,7 +27,7 @@ jobs:
         working-directory: app/web
         env:
           NODE_OPTIONS: --max-old-space-size=6144
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: web-dist
           path: app/web/dist
@@ -61,13 +61,13 @@ jobs:
             ext: tar.gz
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
       # Vendor C++ (basisu dominates compile time) only changes when vendor/
       # or build.zig change; warm caches cut the zig step to minutes.
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             .zig-cache
@@ -76,7 +76,7 @@ jobs:
           restore-keys: zig-release-${{ matrix.target }}-
       # dist from the frontend job; download-artifact stamps fresh mtimes, so
       # build.zig's staleness check embeds it as-is (no bun needed here).
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: web-dist
           path: app/web/dist
@@ -94,7 +94,7 @@ jobs:
         run: ./tools/test-windows.ps1
       - run: sh tools/package.sh "${GITHUB_REF_NAME#v}" "${{ matrix.os }}" "${{ matrix.arch }}" "${{ matrix.ext }}"
         shell: bash
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: assetty-${{ matrix.os }}-${{ matrix.arch }}
           path: out/*
@@ -104,25 +104,25 @@ jobs:
     needs: build
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Only the platform archives: downloading every artifact would also
       # drop the web dist into `out/`, where it would be published as a
       # release asset and listed in the manifest.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: assetty-*
           path: out
           merge-multiple: true
       # The signing step runs through the build system, which wants the web
       # dist to be present; take the artifact the frontend job built.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: web-dist
           path: app/web/dist
       - run: touch app/web/dist/index.html
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
       - run: python3 tools/manifest.py "${GITHUB_REF_NAME#v}" out
       # Sign the manifest with the release key: the app only trusts a
       # manifest whose detached signature verifies against the public key

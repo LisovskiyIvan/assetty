@@ -86,7 +86,7 @@ pub fn build(b: *std.Build) void {
         },
         .flags = &.{ "-O3", "-DNDEBUG" },
     });
-    // libwebp v1.4.0 decoder-only (see vendor/webp/README.md): WebP becomes a
+    // libwebp v1.6.0 decoder-only (see vendor/webp/README.md): WebP becomes a
     // decodable input image. Runtime-dispatched SIMD files are per-arch.
     core_mod.addIncludePath(b.path("vendor/webp"));
     core_mod.addCSourceFiles(.{
@@ -123,7 +123,7 @@ pub fn build(b: *std.Build) void {
             "src/utils/thread_utils.c",
             "src/utils/utils.c",
         },
-        .flags = &.{ "-O3", "-DNDEBUG", "-w" },
+        .flags = &.{ "-O3", "-DNDEBUG", "-w", "-DWEBP_HAVE_AVX2=1" },
     });
     const webp_arch = target.result.cpu.arch;
     if (webp_arch == .x86_64) {
@@ -138,7 +138,7 @@ pub fn build(b: *std.Build) void {
                 "src/dsp/upsampling_sse2.c",
                 "src/dsp/yuv_sse2.c",
             },
-            .flags = &.{ "-O3", "-DNDEBUG", "-w", "-msse2" },
+            .flags = &.{ "-O3", "-DNDEBUG", "-w", "-msse2", "-DWEBP_HAVE_AVX2=1" },
         });
         core_mod.addCSourceFiles(.{
             .root = b.path("vendor/webp"),
@@ -149,7 +149,14 @@ pub fn build(b: *std.Build) void {
                 "src/dsp/upsampling_sse41.c",
                 "src/dsp/yuv_sse41.c",
             },
-            .flags = &.{ "-O3", "-DNDEBUG", "-w", "-msse4.1" },
+            .flags = &.{ "-O3", "-DNDEBUG", "-w", "-msse4.1", "-DWEBP_HAVE_AVX2=1" },
+        });
+        core_mod.addCSourceFiles(.{
+            .root = b.path("vendor/webp"),
+            .files = &.{
+                "src/dsp/lossless_avx2.c",
+            },
+            .flags = &.{ "-O3", "-DNDEBUG", "-w", "-mavx2", "-DWEBP_HAVE_AVX2=1" },
         });
     } else if (webp_arch == .aarch64) {
         core_mod.addCSourceFiles(.{
@@ -179,16 +186,22 @@ pub fn build(b: *std.Build) void {
             "meshoptimizer/indexcodec.cpp",
             "meshoptimizer/vertexcodec.cpp",
             "meshoptimizer/vertexfilter.cpp",
-            // basis_universal v1_60: encoder (ETC1S + UASTC + KTX2) and transcoder
+            // basis_universal v2_50: encoder (ETC1S + UASTC + KTX2) and transcoder
             "basisu/transcoder/basisu_transcoder.cpp",
             "basisu/encoder/3rdparty/android_astc_decomp.cpp",
-            "basisu/encoder/3rdparty/tinyexr.cpp",
             "basisu/encoder/basisu_astc_hdr_6x6_enc.cpp",
             "basisu/encoder/basisu_astc_hdr_common.cpp",
+            "basisu/encoder/basisu_astc_ldr_common.cpp",
+            "basisu/encoder/basisu_astc_ldr_encode.cpp",
+            "basisu/encoder/basisu_astc_ldr_fencode.cpp",
             "basisu/encoder/basisu_backend.cpp",
             "basisu/encoder/basisu_basis_file.cpp",
+            "basisu/encoder/basisu_bc15_spmd.cpp",
+            "basisu/encoder/basisu_bc15_spmd_sse.cpp",
             "basisu/encoder/basisu_bc7enc.cpp",
+            "basisu/encoder/basisu_bc7e_scalar.cpp",
             "basisu/encoder/basisu_comp.cpp",
+            "basisu/encoder/basisu_dds_export.cpp",
             "basisu/encoder/basisu_enc.cpp",
             "basisu/encoder/basisu_etc.cpp",
             "basisu/encoder/basisu_frontend.cpp",
@@ -199,13 +212,15 @@ pub fn build(b: *std.Build) void {
             "basisu/encoder/basisu_resample_filters.cpp",
             "basisu/encoder/basisu_resampler.cpp",
             "basisu/encoder/basisu_ssim.cpp",
+            "basisu/encoder/basisu_tinyexr.cpp",
             "basisu/encoder/basisu_uastc_enc.cpp",
             "basisu/encoder/basisu_uastc_hdr_4x4_enc.cpp",
+            "basisu/encoder/basisu_xbc7_encode.cpp",
             "basisu/encoder/jpgd.cpp",
             "basisu/encoder/pvpngreader.cpp",
             "basisu/basisu_wrapper.cpp",
         },
-        .flags = &.{ "-O3", "-DNDEBUG", "-w", "-std=c++17", basisu_opencl_define },
+        .flags = &.{ "-O3", "-DNDEBUG", "-w", "-std=c++17", "-fno-strict-aliasing", "-DBASISD_SUPPORT_KTX2=1", "-DBASISD_SUPPORT_KTX2_ZSTD=1", "-DBASISU_SUPPORT_ASTCENC=0", "-DBASISU_DISABLE_ANDROID_ASTC_DECOMP=0", basisu_opencl_define },
     });
     if (is_mac) {
         core_mod.linkFramework("OpenCL", .{});

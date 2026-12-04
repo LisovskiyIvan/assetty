@@ -1,6 +1,7 @@
 // basset <-> basis_universal C wrapper implementation.
 #include "basisu_wrapper.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -10,6 +11,7 @@
 #include <vector>
 
 #include "encoder/basisu_comp.h"
+#include "encoder/basisu_enc.h"
 #include "transcoder/basisu_transcoder.h"
 
 namespace {
@@ -81,6 +83,10 @@ extern "C" int basset_basisu_encode(const uint8_t* rgba, int32_t w, int32_t h,
     const float rdo_lambda = params ? params->rdo_lambda : 1.0f;
 
     basisu::basis_compressor_params cp;
+    // v2_50 defaults m_hdr/m_uastc via m_format_mode; set both explicitly so
+    // the wrapper's two supported ETC1S / UASTC LDR 4x4 modes stay unchanged.
+    cp.set_format_mode(uastc ? basist::basis_tex_format::cUASTC_LDR_4x4
+                             : basist::basis_tex_format::cETC1S);
     cp.m_uastc = uastc;
     cp.m_hdr = false;
     cp.m_use_opencl = false;
@@ -89,14 +95,19 @@ extern "C" int basset_basisu_encode(const uint8_t* rgba, int32_t w, int32_t h,
     cp.m_status_output = false;
     cp.m_debug = false;
     cp.m_compute_stats = false;
+    // v2_50 flipped these defaults to true; pin them to the v1_60 behavior.
     cp.m_print_stats = false;
     cp.m_multithreading = true;
     cp.m_perceptual = srgb;
     cp.m_check_for_alpha = true;
     cp.m_force_alpha = false;
+    // v2_50's LDR channel weights default to 9,11,1,11 (sRGB photo weights).
+    // v1_60 treated all channels equally; restore that for linear/normal maps.
+    if (normal_map || !srgb) cp.set_ldr_srgb_channel_weights(false);
 
     cp.m_mip_gen = gen_mips;
     cp.m_mip_srgb = srgb && !normal_map;
+    // v2_50 flipped the default to true; pin it to the v1_60 behavior.
     cp.m_mip_premultiplied = false;
     cp.m_mip_renormalize = normal_map;
     cp.m_mip_wrapping = true;
@@ -105,7 +116,7 @@ extern "C" int basset_basisu_encode(const uint8_t* rgba, int32_t w, int32_t h,
 
     cp.m_renormalize = normal_map;
 
-    cp.m_etc1s_quality_level = quality;
+    cp.m_quality_level = quality;
     cp.m_pack_uastc_ldr_4x4_flags = static_cast<uint32_t>(uastc_level);
     cp.m_rdo_uastc_ldr_4x4 = rdo_lambda > 0.0f;
     cp.m_rdo_uastc_ldr_4x4_quality_scalar = rdo_lambda > 0.0f ? rdo_lambda : 1.0f;
@@ -115,7 +126,7 @@ extern "C" int basset_basisu_encode(const uint8_t* rgba, int32_t w, int32_t h,
     cp.m_rdo_uastc_ldr_4x4_multithreading = true;
 
     cp.m_create_ktx2_file = true;
-    cp.m_ktx2_srgb_transfer_func = srgb && !normal_map;
+    cp.m_ktx2_and_basis_srgb_transfer_function = srgb && !normal_map;
     // zstd supercompression applies to the UASTC payload only; the encoder
     // ignores it for ETC1S (can_use_zstd is false there), but gate here too
     // so the intent is explicit. BASISD_SUPPORT_KTX2_ZSTD defaults to 1 in

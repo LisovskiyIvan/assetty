@@ -38,7 +38,7 @@ The release manifest is **signed**: every release publishes `manifest.json` next
 
 ### Build from source
 
-Requires [Zig 0.17.0](https://ziglang.org) and [bun](https://bun.sh) (frontend build runs automatically):
+Requires [Zig 0.17.1](https://ziglang.org) and [bun](https://bun.sh) (frontend build runs automatically):
 
 ```sh
 git clone <repo> && cd assetty

@@ -1,7 +1,7 @@
-# libwebp v1.4.0 — decoder-only vendored subset
+# libwebp v1.6.0 — decoder-only vendored subset
 
-Source: https://github.com/web-sharp/libwebp (tag v1.4.0),
-tarball `libwebp-1.4.0.tar.gz` from
+Source: https://github.com/webmproject/libwebp/tree/v1.6.0 (tag v1.6.0),
+tarball `libwebp-1.6.0.tar.gz` from
 https://storage.googleapis.com/downloads.webmproject.org/releases/webp/.
 
 Only the **decoder** is vendored (no encode, no demux, no mux). The file set
@@ -18,8 +18,10 @@ is exactly upstream's `libwebpdecoder` amalgam (`src/*/Makefile.am`
   random_utils, thread_utils, utils (+ headers)
 - `src/webp/`: decode.h, types.h, format_constants.h (public) +
   encode.h, mux_types.h (referenced by vendored sources)
-- SIMD (runtime-dispatched, compile-guarded by libwebp's own `cpu.h`):
-  x86: `*_sse2.c` (7) + `*_sse41.c` (5); aarch64: `*_neon.c` (7)
+- SIMD (runtime-dispatched, compile-guarded by libwebp's own `cpu.h`, with
+  `-DWEBP_HAVE_AVX2=1` in x86_64 C flags so `lossless.c` calls the AVX2 init):
+  x86: `*_sse2.c` (7) + `*_sse41.c` (5) + `lossless_avx2.c` (1);
+  aarch64: `*_neon.c` (7)
 
 Upstream layout (`src/...`) is kept verbatim so `#include "src/..."`
 lines work untouched; add `-I vendor/webp` (via
