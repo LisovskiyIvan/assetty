@@ -88,6 +88,16 @@ pub fn build(b: *std.Build) void {
     });
     // libwebp v1.6.0 decoder-only (see vendor/webp/README.md): WebP becomes a
     // decodable input image. Runtime-dispatched SIMD files are per-arch.
+    const webp_arch = target.result.cpu.arch;
+    // lossless.c dispatches SIMD init in the common translation unit: AVX2 is
+    // nested under WEBP_HAVE_SSE41 under WEBP_HAVE_SSE2. Without these macros
+    // the per-arch units compile but are never reached. On x86_64 __SSE2__ is
+    // implicit; SSE4.1/AVX2 must be declared explicitly. Never define them on
+    // other arches (their init functions are not compiled there).
+    const webp_common_flags: []const []const u8 = if (webp_arch == .x86_64)
+        &.{ "-O3", "-DNDEBUG", "-w", "-DWEBP_HAVE_SSE2=1", "-DWEBP_HAVE_SSE41=1", "-DWEBP_HAVE_AVX2=1" }
+    else
+        &.{ "-O3", "-DNDEBUG", "-w" };
     core_mod.addIncludePath(b.path("vendor/webp"));
     core_mod.addCSourceFiles(.{
         .root = b.path("vendor/webp"),
@@ -123,9 +133,8 @@ pub fn build(b: *std.Build) void {
             "src/utils/thread_utils.c",
             "src/utils/utils.c",
         },
-        .flags = &.{ "-O3", "-DNDEBUG", "-w", "-DWEBP_HAVE_AVX2=1" },
+        .flags = webp_common_flags,
     });
-    const webp_arch = target.result.cpu.arch;
     if (webp_arch == .x86_64) {
         core_mod.addCSourceFiles(.{
             .root = b.path("vendor/webp"),
@@ -138,7 +147,7 @@ pub fn build(b: *std.Build) void {
                 "src/dsp/upsampling_sse2.c",
                 "src/dsp/yuv_sse2.c",
             },
-            .flags = &.{ "-O3", "-DNDEBUG", "-w", "-msse2", "-DWEBP_HAVE_AVX2=1" },
+            .flags = &.{ "-O3", "-DNDEBUG", "-w", "-msse2" },
         });
         core_mod.addCSourceFiles(.{
             .root = b.path("vendor/webp"),
@@ -149,14 +158,14 @@ pub fn build(b: *std.Build) void {
                 "src/dsp/upsampling_sse41.c",
                 "src/dsp/yuv_sse41.c",
             },
-            .flags = &.{ "-O3", "-DNDEBUG", "-w", "-msse4.1", "-DWEBP_HAVE_AVX2=1" },
+            .flags = &.{ "-O3", "-DNDEBUG", "-w", "-msse4.1" },
         });
         core_mod.addCSourceFiles(.{
             .root = b.path("vendor/webp"),
             .files = &.{
                 "src/dsp/lossless_avx2.c",
             },
-            .flags = &.{ "-O3", "-DNDEBUG", "-w", "-mavx2", "-DWEBP_HAVE_AVX2=1" },
+            .flags = &.{ "-O3", "-DNDEBUG", "-w", "-mavx2" },
         });
     } else if (webp_arch == .aarch64) {
         core_mod.addCSourceFiles(.{

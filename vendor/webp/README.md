@@ -18,8 +18,9 @@ is exactly upstream's `libwebpdecoder` amalgam (`src/*/Makefile.am`
   random_utils, thread_utils, utils (+ headers)
 - `src/webp/`: decode.h, types.h, format_constants.h (public) +
   encode.h, mux_types.h (referenced by vendored sources)
-- SIMD (runtime-dispatched, compile-guarded by libwebp's own `cpu.h`, with
-  `-DWEBP_HAVE_AVX2=1` in x86_64 C flags so `lossless.c` calls the AVX2 init):
+- SIMD (runtime-dispatched, compile-guarded by libwebp's own `cpu.h`; x86_64
+  common C flags define `WEBP_HAVE_SSE2/SSE41/AVX2` so `lossless.c` reaches the
+  SSE2, SSE4.1 and AVX2 inits):
   x86: `*_sse2.c` (7) + `*_sse41.c` (5) + `lossless_avx2.c` (1);
   aarch64: `*_neon.c` (7)
 
