@@ -1,5 +1,5 @@
-/** One Babylon engine + scene, used by the Viewer tab and by both Optimize panes. */
-import { Engine } from "@babylonjs/core/Engines/engine";
+/** One scene view on the shared Babylon engine (Viewer tab + both Optimize panes). */
+import type { Engine } from "@babylonjs/core/Engines/engine";
 import { Scene } from "@babylonjs/core/scene";
 import { ArcRotateCamera } from "@babylonjs/core/Cameras/arcRotateCamera";
 import { HemisphericLight } from "@babylonjs/core/Lights/hemisphericLight";
@@ -38,7 +38,17 @@ import "@babylonjs/loaders/glTF/2.0/Extensions/KHR_lights_punctual";
 import { b64ToBytes } from "./bridge";
 import { t } from "./i18n";
 import { notify } from "./notify";
-import { registerViewerScene, sharedEnvironmentUrl } from "./sceneWorkspace";
+import {
+  acquireEngine,
+  disableView,
+  enableView,
+  registerSceneView,
+  registerViewerScene,
+  releaseEngine,
+  resizeEngineCanvas,
+  sharedEnvironmentUrl,
+  type SceneViewHandle,
+} from "./sceneWorkspace";
 
 /** glTF container extension the viewer feeds to Babylon's SceneLoader. */
 export type ModelExt = ".glb" | ".gltf";
@@ -84,6 +94,7 @@ export class ViewerScene {
   readonly camera: ArcRotateCamera;
   readonly highlight: HighlightLayer;
   private resizeObserver: ResizeObserver;
+  private readonly view: SceneViewHandle;
   private readonly unregisterScene: () => void;
   private inputAbort = new AbortController();
   private disposed = false;
@@ -107,18 +118,8 @@ export class ViewerScene {
     this.label = label;
     this.canvas = canvas;
     this.unregisterScene = registerViewerScene(this);
-    this.engine = new Engine(canvas, true, {
-      antialias: true,
-      // DPR is clamped by hand below: adaptToDeviceRatio would render at the
-      // full device ratio (2x on Retina Macs = 4x pixels) in EVERY scene
-      // (viewer + two optimize panes), and HighlightLayer blur on top.
-      adaptToDeviceRatio: false,
-      stencil: true,
-      premultipliedAlpha: false,
-      powerPreference: "high-performance",
-    });
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-    this.engine.setHardwareScalingLevel(1 / dpr);
+    // The engine (and its hidden master canvas) is shared by all three panes.
+    this.engine = acquireEngine();
 
     this.scene = new Scene(this.engine);
     this.scene.clearColor = new Color4(0.05, 0.07, 0.09, 1);
@@ -134,7 +135,6 @@ export class ViewerScene {
       Vector3.Zero(),
       this.scene,
     );
-    this.camera.attachControl(canvas, true);
     this.camera.wheelPrecision = 40;
     this.camera.pinchPrecision = 60;
     this.camera.panningSensibility = 90;
@@ -142,6 +142,9 @@ export class ViewerScene {
     this.camera.upperRadiusLimit = 5000;
     this.camera.minZ = 0.01;
     this.camera.maxZ = 10000;
+    // Registers the view, focuses this canvas for input/picking and attaches
+    // the scene + camera controls to Babylon's engine input element.
+    this.view = registerSceneView(canvas, this.scene, this.camera, () => this.onFrame());
 
     const hemi = new HemisphericLight("hemi", new Vector3(0.2, 1, 0.1), this.scene);
     hemi.intensity = 1.1;
@@ -248,10 +251,11 @@ export class ViewerScene {
     if (this.disposed) return;
     const rect = this.canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
-    this.engine.resize();
+    resizeEngineCanvas(this.canvas);
     // While paused (hidden tab) no frame is scheduled, so the corrected
-    // drawing buffer would only show up on the next resume. Paint it now.
-    if (!this.running) this.scene.render();
+    // drawing buffer would only show up on the next resume. Paint one frame
+    // through the view so its 2D target canvas gets the copy too.
+    if (!this.running) this.requestRender(1);
   };
 
   /**
@@ -272,12 +276,12 @@ export class ViewerScene {
     });
   };
 
-  private renderLoop = (): void => {
+  /** Called by the shared engine loop after this view's scene rendered. */
+  private onFrame = (): void => {
     if (this.disposed) return;
-    this.scene.render();
     if (this.settleLeft > 0 && --this.settleLeft === 0) {
-      this.engine.stopRenderLoop();
       this.running = false;
+      disableView(this.canvas);
     }
   };
 
@@ -297,14 +301,14 @@ export class ViewerScene {
     this.settleLeft = Math.max(this.settleLeft, frames);
     if (!this.running) {
       this.running = true;
-      this.engine.runRenderLoop(this.renderLoop);
+      enableView(this.canvas);
     }
   }
 
   /** Stops rendering while the tab is hidden (saves GPU on background tabs). */
   pause(): void {
     if (this.disposed || !this.running) return;
-    this.engine.stopRenderLoop();
+    disableView(this.canvas);
     this.running = false;
     this.settleLeft = 0;
   }
@@ -661,7 +665,9 @@ export class ViewerScene {
     this.inputAbort.abort();
     window.removeEventListener("resize", this.resize);
     this.resizeObserver.disconnect();
-    this.engine.stopRenderLoop();
+    // Detach controls, unregister the view and release one engine owner. The
+    // engine itself is disposed only when the last view releases it.
+    this.view.release();
     // The inspector dock keeps a token bound to this scene: tell the shell to
     // detach it first so a disposed scene is never kept alive (main.ts hides
     // the dock when the event's scene is the bound one; sync dispatch, so the
@@ -675,7 +681,7 @@ export class ViewerScene {
     }
     this.unregisterScene();
     this.scene.dispose();
-    this.engine.dispose();
+    releaseEngine();
   }
 }
 
