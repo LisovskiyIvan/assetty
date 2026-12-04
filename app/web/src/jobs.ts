@@ -100,6 +100,103 @@ export function jobLabelKey(kind: JobKind): string {
 }
 
 /**
+ * One lifecycle helper per flow: generation token, gate claim/release,
+ * re-arming timeout and the cancel handshake. Tabs keep only their UI state;
+ * the gate, the generation and the timer rules live here.
+ */
+export interface CancelResult {
+  accepted: boolean;
+  failed: boolean;
+  /** False when the job finished while the cancel RPC was in flight. */
+  active: boolean;
+}
+
+export interface JobSession {
+  /** Takes the gate for `kind` and starts a new generation; null when busy. */
+  begin(kind: JobKind): number | null;
+  check(token: number): boolean;
+  /** Invalidates the generation without releasing the backend gate. */
+  bump(): void;
+  end(kind: JobKind): void;
+  armTimeout(token: number, onTick: () => void): void;
+  clearTimeout(): void;
+  /**
+   * Requests cancellation. The gate stays claimed until the terminal event;
+   * a refused request restores the cancelling flag for the owner.
+   */
+  requestCancel(
+    kind: JobKind,
+    token: number,
+    invoke: () => Promise<boolean>,
+    onError?: (err: unknown) => void,
+  ): Promise<CancelResult>;
+}
+
+function newSeq(): { next(): number; check(token: number): boolean; bump(): void } {
+  let seq = 0;
+  return {
+    next: () => ++seq,
+    check: (token) => token === seq,
+    bump: () => {
+      seq++;
+    },
+  };
+}
+
+export function createJobSession(timeoutMs = 10 * 60 * 1000): JobSession {
+  const seq = newSeq();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearTimeoutTimer(): void {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+
+  return {
+    begin(kind) {
+      if (getJob().kind !== null || !claimJob(kind)) return null;
+      return seq.next();
+    },
+    check: (token) => seq.check(token),
+    bump() {
+      seq.bump();
+    },
+    end(kind) {
+      clearTimeoutTimer();
+      releaseJob(kind);
+    },
+    clearTimeout: clearTimeoutTimer,
+    armTimeout(token, onTick) {
+      clearTimeoutTimer();
+      timer = setTimeout(() => {
+        timer = null;
+        if (!seq.check(token) || getJob().kind === null) return;
+        onTick();
+      }, timeoutMs);
+    },
+    async requestCancel(kind, token, invoke, onError) {
+      if (!seq.check(token) || getJob().kind !== kind) {
+        return { accepted: false, failed: false, active: false };
+      }
+      setJobCancelling(kind, true);
+      let accepted = false;
+      let failed = false;
+      try {
+        accepted = await invoke();
+      } catch (err) {
+        failed = true;
+        onError?.(err);
+      }
+      const active = seq.check(token) && getJob().kind === kind;
+      if (active && !accepted) setJobCancelling(kind, false);
+      return { accepted, failed, active };
+    },
+  };
+}
+
+/**
  * True for the terminal event of a user-cancelled job (`ok: false, error:
  * "Cancelled"`). Cancel is neutral — never an error — and must not drop the
  * previous finished result. Lives here (not in guards.ts) so it stays

@@ -1,13 +1,11 @@
 /** Optimize tab mount: layout, step form, result state, subscriptions. */
 import { app } from "../../app";
 import { buildOptimizeForm, closeFieldHelp, fieldHelpButton } from "../../optimizeForm";
-import { onLang, t } from "../../i18n";
+import { bindI18n, onLang, t } from "../../i18n";
 import { getSettings, onSettingsChange, textureOverridesCount } from "../../settings";
 import type { OptimizeSteps, TextureFormat } from "../../settings";
-import type { LodsItem } from "../../bridge";
 import { el, clear } from "../../ui";
 import { notify } from "../../notify";
-import type { OptimizeResult } from "../../types";
 import type { TabHandle } from "../types";
 import { createDualView } from "./dual";
 import { createLodsSection } from "./lods";
@@ -22,32 +20,27 @@ export function mountOptimize(): TabHandle {
   const side = el("div", { class: "tab-side" });
   root.append(main, side);
 
-  let lastResult: OptimizeResult | null = null;
-  /** Last rendered report numbers. Survives a discard (only the artifact
-   * goes) so the before/after table stays put; cleared by the next run. */
-  let lastReport: OptimizeResult | null = null;
-  /** Last finished LOD ladder; cleared by the next ladder, survives discards. */
-  let lastLods: LodsItem[] | null = null;
+  // Result/report/LOD state lives on App; the tab only renders from it.
 
   const run = createRunFlow({
     dual,
-    getResult: () => lastResult,
+    getResult: () => app.result,
     onRunStarted: () => {
       // The previous result/report stay until the new one lands: a cancelled
       // run must not lose them. The progress strip shows the fresh run.
     },
     onFinished: (res) => {
-      lastResult = res;
-      lastReport = res;
+      app.result = res;
+      app.report = res;
       report.render(res, true);
       dual.setResult(res);
     },
     onDiscarded: (outPath) => {
       // A new run may have superseded this result while the unlink was in flight.
-      if (lastResult?.out_path !== outPath) return;
-      lastResult = null;
+      if (app.result?.out_path !== outPath) return;
+      app.result = null;
       dual.setResult(null);
-      if (lastReport) report.render(lastReport, false);
+      if (app.report) report.render(app.report, false);
       syncAll();
       if (app.viewPath === outPath && app.sourcePath) app.setView(app.sourcePath);
       notify(t("opt.discarded"), "ok");
@@ -56,7 +49,7 @@ export function mountOptimize(): TabHandle {
       // The previous ladder stays until the new one lands (same no-loss rule).
     },
     onLodsFinished: (items) => {
-      lastLods = items;
+      app.lods = items;
       lods.render(items);
     },
     refreshTexExtra: () => syncTexExtra(),
@@ -71,7 +64,7 @@ export function mountOptimize(): TabHandle {
 
   const stepsPanel = el("div", { class: "panel" });
   const stepsBody = el("div", { class: "panel-body form" });
-  const stepsHead = el("span");
+  const stepsHead = el("span", { i18n: "opt.stepsTitle" });
   stepsPanel.append(el("div", { class: "panel-head" }, stepsHead), stepsBody);
   side.append(stepsPanel);
 
@@ -207,20 +200,17 @@ export function mountOptimize(): TabHandle {
   side.append(report.panel);
   side.append(run.exportNote);
 
-  function syncStatic(): void {
-    stepsHead.textContent = t("opt.stepsTitle");
+  /** Re-renders state-driven surfaces; static strings come from the binder. */
+  function syncAll(): void {
+    form.sync();
+    syncTexExtra();
     report.syncHead();
     lods.syncTexts();
     dual.resync();
     run.syncTexts();
     dual.syncEmptyHint();
-  }
-
-  function syncAll(): void {
-    form.sync();
-    syncTexExtra();
     run.syncControls();
-    syncStatic();
+    bindI18n(root);
   }
   syncAll();
 
@@ -238,15 +228,10 @@ export function mountOptimize(): TabHandle {
   // Instant language switch: rebuild the shared step form (static labels),
   // then re-render every dynamic surface incl. the last report.
   const offLang = onLang(() => {
-    for (const btn of Array.from(root.querySelectorAll(".help-btn"))) {
-      const anchor = btn as HTMLElement;
-      anchor.title = t("help.whatDoes");
-      anchor.setAttribute("aria-label", t("help.aria", { id: anchor.dataset.help ?? "" }));
-    }
     buildForm();
-    if (lastReport) report.render(lastReport, lastResult?.out_path === lastReport.out_path);
+    if (app.report) report.render(app.report, app.result?.out_path === app.report.out_path);
     else report.reset();
-    if (lastLods) lods.render(lastLods);
+    if (app.lods) lods.render(app.lods);
     else lods.reset();
     syncAll();
   });
@@ -287,7 +272,6 @@ export function mountOptimize(): TabHandle {
       // 0×0 notifications were (correctly) ignored, so re-sync once the pane
       // actually has a box again.
       dual.forceResize();
-      void run.loadPresets();
       syncAll();
       dual.resync();
     },

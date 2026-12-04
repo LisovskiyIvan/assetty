@@ -81,6 +81,32 @@ export class Bridge {
     return rawCall(this.native, method, args);
   }
 
+  /**
+   * One picker/path call. The canonical wire reply is `{ path: string | null }`;
+   * bare strings and `file` aliases are deliberately not tolerated. Demo mode
+   * and missing-method behavior are the only per-caller variations.
+   */
+  private async callPath(
+    method: string,
+    args: unknown[],
+    options: { demoPath?: string | null; missingKey?: string; missingThrows?: boolean } = {},
+  ): Promise<OpenDialogResult> {
+    if (!this.live) {
+      toast(t("toast.runViaBinary"), "error");
+      return { path: options.demoPath ?? null };
+    }
+    if (!this.native?.methods.includes(method)) {
+      if (options.missingThrows) throw new Error(`backend has no ${method}()`);
+      toast(t(options.missingKey ?? "toast.noOpenDialog"), "error");
+      return { path: null };
+    }
+    const res = asRecord(parseMaybeJson(await this.raw(method, args)));
+    const value = res.path;
+    return {
+      path: typeof value === "string" && value.trim() ? value : null,
+    };
+  }
+
   async info(path: string): Promise<Info> {
     if (!this.live) return this.demo.info(path);
     return assertInfo(asRecord(parseMaybeJson(await this.raw("info", [path]))));
@@ -397,25 +423,9 @@ export class Bridge {
     return assertUpdateApply(asRecord(parseMaybeJson(await this.raw("updateApply", []))));
   }
 
-  /**
-   * Native file picker. Resolves `{ path }` on pick and `{ path: null }` on cancel.
-   * Tolerates a bare path string, `null`, or a missing backend method.
-   */
+  /** Native file picker. Resolves `{ path }` on pick, `{ path: null }` on cancel. */
   async openDialog(): Promise<OpenDialogResult> {
-    if (!this.live) {
-      toast(t("toast.runViaBinary"), "error");
-      return { path: null };
-    }
-    if (!this.native || !this.native.methods.includes("openDialog")) {
-      toast(t("toast.noOpenDialog"), "error");
-      return { path: null };
-    }
-    const res = parseMaybeJson(await this.raw("openDialog", []));
-    if (res == null) return { path: null };
-    if (typeof res === "string") return { path: res.trim() || null };
-    const obj = asRecord(res);
-    const p = obj.path ?? obj.file;
-    return { path: p == null || String(p).trim() === "" ? null : String(p) };
+    return this.callPath("openDialog", [], { missingKey: "toast.noOpenDialog" });
   }
 
   /** Paths supplied by Finder, the Dock, or a desktop launcher. */
@@ -429,20 +439,9 @@ export class Bridge {
   }
 
   async openDialogAt(dir?: string | null): Promise<OpenDialogResult> {
-    if (!this.live) {
-      toast(t("toast.runViaBinary"), "error");
-      return { path: null };
-    }
-    if (this.native && this.native.methods.includes("openDialogAt")) {
-      const seed = dir?.trim() ? dir.trim() : null;
-      const res = parseMaybeJson(await this.raw("openDialogAt", [seed ?? ""]));
-      if (res == null) return { path: null };
-      if (typeof res === "string") return { path: res.trim() || null };
-      const obj = asRecord(res);
-      const p = obj.path ?? obj.file;
-      return { path: p == null || String(p).trim() === "" ? null : String(p) };
-    }
-    return this.openDialog();
+    if (this.live && !this.native?.methods.includes("openDialogAt")) return this.openDialog();
+    const seed = dir?.trim() ? dir.trim() : null;
+    return this.callPath("openDialogAt", [seed ?? ""]);
   }
 
   /**
@@ -450,63 +449,38 @@ export class Bridge {
    * Resolves `{ path }` to the staged file (errors arrive as thrown Errors).
    */
   async dropFile(name: string, b64: string): Promise<OpenDialogResult> {
-    if (!this.live) {
-      toast(t("toast.runViaBinary"), "error");
-      return { path: `/demo/${name}` };
-    }
-    if (!this.native || !this.native.methods.includes("dropFile")) {
-      throw new Error("backend has no dropFile()");
-    }
-    const res = parseMaybeJson(await this.raw("dropFile", [name, b64]));
-    if (res == null) return { path: null };
-    if (typeof res === "string") return { path: res.trim() || null };
-    const obj = asRecord(res);
-    const p = obj.path ?? obj.file;
-    return { path: p == null || String(p).trim() === "" ? null : String(p) };
+    return this.callPath("dropFile", [name, b64], {
+      demoPath: `/demo/${name}`,
+      missingThrows: true,
+    });
   }
 
   /**
    * Bundles dropped textures into a synthetic GLB preview session.
    */
   async dropTextures(files: Array<{ name: string; b64: string }>): Promise<OpenDialogResult> {
-    if (!this.live) {
-      toast(t("toast.runViaBinary"), "error");
-      return { path: "/demo/DamagedHelmet.glb" };
-    }
-    if (!this.native || !this.native.methods.includes("dropTextures")) {
-      throw new Error("backend has no dropTextures()");
-    }
-    const res = parseMaybeJson(await this.raw("dropTextures", [JSON.stringify({ files })]));
-    if (res == null) return { path: null };
-    if (typeof res === "string") return { path: res.trim() || null };
-    const obj = asRecord(res);
-    const p = obj.path ?? obj.file;
-    return { path: p == null || String(p).trim() === "" ? null : String(p) };
+    return this.callPath("dropTextures", [JSON.stringify({ files })], {
+      demoPath: "/demo/DamagedHelmet.glb",
+      missingThrows: true,
+    });
   }
 
   /**
    * Opens native folder picker to select a directory with textures.
    */
   async openFolderDialog(dir?: string | null): Promise<OpenDialogResult> {
-    if (!this.live) {
-      toast(t("toast.runViaBinary"), "error");
-      return { path: null };
-    }
-    if (!this.native || !this.native.methods.includes("openFolderDialog")) {
-      throw new Error("backend has no openFolderDialog()");
-    }
-    const res = parseMaybeJson(await this.raw("openFolderDialog", [dir ?? null]));
-    if (res == null) return { path: null };
-    if (typeof res === "string") return { path: res.trim() || null };
-    const obj = asRecord(res);
-    const p = obj.path ?? obj.file;
-    return { path: p == null || String(p).trim() === "" ? null : String(p) };
+    return this.callPath("openFolderDialog", [dir ?? null], { missingThrows: true });
   }
 
   /**
    * Exports an individual texture from the loaded session/model as KTX2.
    */
-  async exportTexture(path: string, index: number, targetPath: string, settings?: string): Promise<{ ok: boolean; path: string; bytes: number }> {
+  async exportTexture(
+    path: string,
+    index: number,
+    targetPath: string,
+    settings?: string,
+  ): Promise<{ ok: boolean; path: string; bytes: number }> {
     if (!this.live) throw new Error("not live");
     const raw = await this.raw("exportTexture", [path, index, targetPath, settings ?? null]);
     const res = parseMaybeJson(raw);
@@ -518,7 +492,11 @@ export class Bridge {
   /**
    * Batch exports all textures from the loaded session/model to a folder.
    */
-  async exportAllTextures(path: string, targetDir: string, settings?: string): Promise<{ ok: boolean; count: number; dir: string; paths: string[] }> {
+  async exportAllTextures(
+    path: string,
+    targetDir: string,
+    settings?: string,
+  ): Promise<{ ok: boolean; count: number; dir: string; paths: string[] }> {
     if (!this.live) throw new Error("not live");
     const raw = await this.raw("exportAllTextures", [path, targetDir, settings ?? null]);
     const res = parseMaybeJson(raw);
@@ -555,21 +533,8 @@ export class Bridge {
    * `{ path: null }` on cancel.
    */
   async pickSavePath(name?: string): Promise<OpenDialogResult> {
-    if (!this.live) {
-      toast(t("toast.runViaBinary"), "error");
-      return { path: null };
-    }
-    if (!this.native || !this.native.methods.includes("pickSavePath")) {
-      toast(t("toast.noSavePath"), "error");
-      return { path: null };
-    }
     const suggestion = name?.trim() ? name : "model.opt.glb";
-    const res = parseMaybeJson(await this.raw("pickSavePath", [suggestion]));
-    if (res == null) return { path: null };
-    if (typeof res === "string") return { path: res.trim() || null };
-    const obj = asRecord(res);
-    const p = obj.path ?? obj.file;
-    return { path: p == null || String(p).trim() === "" ? null : String(p) };
+    return this.callPath("pickSavePath", [suggestion], { missingKey: "toast.noSavePath" });
   }
 
   /**

@@ -3,7 +3,7 @@
  * passed rungs; Save as… / View reuse the report banner helpers.
  */
 import { t } from "../../i18n";
-import { el, fmtBytes, fmtNum, fmtSecs } from "../../ui";
+import { el, fmtBytes, fmtNum, fmtSecs, makeTable } from "../../ui";
 import { bannerButton, copyPathButton } from "../../ui/banner";
 import type { LodsItem } from "../../bridge";
 
@@ -61,24 +61,17 @@ export function createLodsSection(cbs: LodsCbs): LodsApi {
       );
     });
     bodyHost.replaceChildren(
-      el(
-        "table",
-        { class: "fixed" },
-        el(
-          "thead",
-          null,
-          el(
-            "tr",
-            null,
-            el("th", { class: "num", text: t("opt.lodsColRatio") }),
-            el("th", { text: t("opt.lodsColFile") }),
-            el("th", { class: "num", text: t("opt.rowTriangles") }),
-            el("th", { class: "num", text: t("opt.rowDisk") }),
-            el("th", { class: "num", text: "secs" }),
-            el("th", { class: "num", text: "" }),
-          ),
-        ),
-        el("tbody", null, ...rows),
+      makeTable(
+        [
+          ["ratio", true, "opt.lodsColRatio"],
+          ["file", false, "opt.lodsColFile"],
+          ["triangles", true, "opt.rowTriangles"],
+          ["disk", true, "opt.rowDisk"],
+          ["secs", true],
+          ["", true],
+        ],
+        rows,
+        "fixed",
       ),
       el("div", { class: "hint", text: t("opt.lodsNote") }),
     );

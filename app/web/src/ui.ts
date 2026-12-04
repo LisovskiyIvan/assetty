@@ -14,7 +14,19 @@ export function el<K extends keyof HTMLElementTagNameMap>(
       if (value == null || value === false) continue;
       if (key === "class") node.className = String(value);
       else if (key === "text") node.textContent = String(value);
-      else if (key === "dataset") Object.assign(node.dataset, value as object);
+      else if (key === "i18n") {
+        node.dataset.i18n = String(value);
+        node.textContent = t(String(value));
+      } else if (key === "i18nTitle") {
+        node.dataset.i18nTitle = String(value);
+        node.title = t(String(value));
+      } else if (key === "i18nAria") {
+        node.dataset.i18nAria = String(value);
+        node.setAttribute("aria-label", t(String(value)));
+      } else if (key === "i18nPlaceholder") {
+        node.dataset.i18nPlaceholder = String(value);
+        (node as HTMLInputElement).placeholder = t(String(value));
+      } else if (key === "dataset") Object.assign(node.dataset, value as object);
       else if (key.startsWith("on") && typeof value === "function") {
         node.addEventListener(key.slice(2).toLowerCase(), value as EventListener);
       } else if (key === "style" && typeof value === "object") {
@@ -105,14 +117,6 @@ export function psnrBadge(psnr: number): HTMLElement {
   return el("span", { class: `badge ${cls}`, text: `${psnr.toFixed(2)} dB` });
 }
 
-/** Hint shown by tabs that need a model before they can do anything. */
-export const OPEN_HINT = "Open a model first (⌘O)";
-
-/** Localized version of {@link OPEN_HINT} — call at render time. */
-export function openHintText(): string {
-  return t("viewer.openHint");
-}
-
 /** Centered empty state with an optional call-to-action button. */
 export function emptyState(
   message: string,
@@ -195,17 +199,54 @@ export async function copyText(text: string): Promise<boolean> {
   }
 }
 
-export function makeTable(headers: Array<[string, boolean?]>, rows: HTMLElement[]): HTMLElement {
+/**
+ * Shared table shell: headers are `[label, numeric?, i18nKey?]`. Static headers
+ * can pass the key for the declarative binder; dynamic ones pass only a label.
+ */
+export function makeTable(
+  headers: Array<[string, boolean?, string?]>,
+  rows: HTMLElement[],
+  className = "",
+): HTMLElement {
   const thead = el(
     "thead",
     null,
     el(
       "tr",
       null,
-      ...headers.map(([label, num]) => el("th", { class: num ? "num" : "", text: label })),
+      ...headers.map(([label, num, key]) =>
+        el("th", {
+          class: num ? "num" : "",
+          text: key ? t(key) : label,
+          ...(key ? { i18n: key } : {}),
+        }),
+      ),
     ),
   );
-  return el("table", null, thead, el("tbody", null, ...rows));
+  return el("table", { class: className || null }, thead, el("tbody", null, ...rows));
+}
+
+/** Shared "open a model" empty state (Viewer, Optimize compare, Textures). */
+export function openHintState(
+  onOpen: () => void,
+  messageKey = "viewer.openHint",
+  overlay = false,
+): HTMLElement {
+  const node = el(
+    "div",
+    { class: `empty-state${overlay ? " overlay" : ""}` },
+    el("div", { class: "empty-state-text", i18n: messageKey }),
+    el("button", { class: "primary", i18n: "common.open", onclick: onOpen }),
+  );
+  return node;
+}
+
+/** Switches the message of a shared open hint (used when only a view exists). */
+export function setOpenHintMessage(node: HTMLElement, messageKey: string): void {
+  const text = node.querySelector<HTMLElement>(".empty-state-text");
+  if (!text) return;
+  text.dataset.i18n = messageKey;
+  text.textContent = t(messageKey);
 }
 
 /** Last segment of a path (the save panel's suggested file name). */

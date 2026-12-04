@@ -116,8 +116,12 @@ export function fieldHelpButton(id: string): HTMLElement {
     class: "help-btn",
     type: "button",
     text: "?",
-    title: t("help.whatDoes"),
-    dataset: { help: id },
+    i18nTitle: "help.whatDoes",
+    dataset: {
+      help: id,
+      i18nAria: "help.aria",
+      i18nArgs: JSON.stringify({ id }),
+    },
   });
   btn.setAttribute("aria-label", t("help.aria", { id }));
   btn.addEventListener("click", (ev) => {

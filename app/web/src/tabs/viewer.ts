@@ -6,8 +6,8 @@
  * empty state and the load lifecycle.
  */
 import { app } from "../app";
-import { el, emptyState } from "../ui";
-import { onLang, t } from "../i18n";
+import { el, openHintState } from "../ui";
+import { bindI18n, t } from "../i18n";
 import { ViewerScene, modelExt } from "../viewer";
 import type { AbstractMesh } from "@babylonjs/core/Meshes/abstractMesh";
 import type { TabHandle } from "./types";
@@ -30,9 +30,9 @@ export function mountViewer(): TabHandle {
   const shapeToolbar = el("div", { class: "viewer-shape-toolbar" });
   shapeToolbar.hidden = true;
 
-  const sphereBtn = el("button", { class: "active", text: t("viewer.shapeSphere") });
-  const cubeBtn = el("button", { text: t("viewer.shapeCube") });
-  const planeBtn = el("button", { text: t("viewer.shapePlane") });
+  const sphereBtn = el("button", { class: "active", i18n: "viewer.shapeSphere" });
+  const cubeBtn = el("button", { i18n: "viewer.shapeCube" });
+  const planeBtn = el("button", { i18n: "viewer.shapePlane" });
 
   function setShape(shape: "sphere" | "cube" | "plane"): void {
     sphereBtn.classList.toggle("active", shape === "sphere");
@@ -46,11 +46,7 @@ export function mountViewer(): TabHandle {
   planeBtn.onclick = () => setShape("plane");
   shapeToolbar.append(sphereBtn, cubeBtn, planeBtn);
 
-  const openHint = emptyState(t("viewer.openHint"), {
-    label: t("common.open"),
-    onClick: () => void app.pickAndOpen(),
-  });
-  openHint.classList.add("overlay");
+  const openHint = openHintState(() => void app.pickAndOpen(), "viewer.openHint", true);
   openHint.hidden = true;
   wrap.append(canvas, label, loading, shapeToolbar, openHint);
   main.append(wrap);
@@ -64,18 +60,6 @@ export function mountViewer(): TabHandle {
     loading.textContent = text ?? t("viewer.loading");
     loading.classList.toggle("show", on);
   };
-
-  /** Re-renders visible strings in the active language (no reload). */
-  function syncStrings(): void {
-    loading.textContent = t("viewer.loading");
-    sphereBtn.textContent = t("viewer.shapeSphere");
-    cubeBtn.textContent = t("viewer.shapeCube");
-    planeBtn.textContent = t("viewer.shapePlane");
-    const text = openHint.querySelector(".empty-state-text");
-    if (text) text.textContent = t("viewer.openHint");
-    const btn = openHint.querySelector("button");
-    if (btn) btn.textContent = t("common.open");
-  }
 
   async function loadPath(path: string): Promise<void> {
     const seq = ++viewSeq;
@@ -136,12 +120,11 @@ export function mountViewer(): TabHandle {
     pendingPath = d.path;
     if (viewer) void loadPath(d.path);
   });
-  const offLang = onLang(() => syncStrings());
 
   return {
     el: root,
     activate: () => {
-      syncStrings();
+      bindI18n(root);
       if (!viewer) {
         try {
           viewer = new ViewerScene(canvas, "viewer");
@@ -169,7 +152,6 @@ export function mountViewer(): TabHandle {
     deactivate: () => viewer?.pause(),
     dispose: () => {
       offView();
-      offLang();
       if (viewer) {
         app.setViewer(null);
         viewer.dispose();

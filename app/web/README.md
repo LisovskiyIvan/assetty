@@ -17,14 +17,14 @@ The Zig app serves the contents of `dist/`; `base: "./"` keeps every URL relativ
 
 1. `window.nanoui.invoke(method, ...args)` if present
 2. `window.nanoui` with the methods directly
-3. a bound backend object on the global scope (`window.backend`, `window.assetty`, …)
-4. flat globals `window.<prefix>_<method>`
+3. a bound backend object on a known global (`window.assettyNative`, `window.assetty`,
+   `window.bridge`, `window.host`, …) that exposes `info()` and `optimize()`
 
 Methods called (JSON string in / out, promises or plain values):
 
 | method | args | returns |
 | --- | --- | --- |
-| `openDialog()` | — | path string |
+| `openDialog()` / `openDialogAt(dir?)` / `pickSavePath(name?)` / `openFolderDialog(dir?)` | — | canonical `{ path: string \| null }` (bare path strings are no longer accepted) |
 | `listDir(path)` | path | `{ entries: [{ name, path, is_dir, size }] }` |
 | `info(path)` | path | same JSON as `assetty info --json` |
 | `loadBytes(path)` | path | `{ b64, size }` or bare base64 |
@@ -44,13 +44,23 @@ Events:
 - `textureEncodeDone` `{ ok, index, ktx2_size, psnr, vram_after, before_png, after_png,
   width, height, mip_levels, format, settings: { format, quality, max_size, generate_mips } }`
 
-Subscribed via `backend.on(event, cb)` / `addEventListener` / `subscribe`, falling
-back to DOM events `nanoui:<event>` and `<event>`. `texturePreview` and
-`textureEncode` are feature-detected: a host without them still lists images and
-shows a toast instead of breaking the tab.
+One DOM event bus: `backend.on(event, cb)` / `addEventListener` / `subscribe` is
+opened once per event and its payload is dispatched as a `nanoui:<event>`
+CustomEvent. Callers listen only on `nanoui:<event>` and the bare `<event>`
+DOM name, so hosts that dispatch DOM events directly (demo/headless) use the
+same stream. `texturePreview` and `textureEncode` are feature-detected: a host
+without them still lists images and shows a toast instead of breaking the tab.
 
 If nothing is found the UI runs in demo mode: banner, static fixtures, backend
 actions disabled.
+
+## Controls
+
+Theme and language are edited only in the Settings tab (no topbar quick-toggles);
+presets are listed/loaded/saved only in Settings. Their effect is applied to the
+shared step form used by the Optimize tab. Static labels use `data-i18n`
+attributes resolved by the single binder in `src/i18n.ts`; dynamic text (paths,
+progress, toasts) still renders through `t()` at call time.
 
 ## KTX2
 

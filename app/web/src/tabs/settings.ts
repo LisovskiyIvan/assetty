@@ -1,6 +1,6 @@
 import { app } from "../app";
 import { buildOptimizeForm, closeFieldHelp } from "../optimizeForm";
-import { onLang, t } from "../i18n";
+import { bindI18n, onLang, t } from "../i18n";
 import {
   applySettingsText,
   getSettings,
@@ -106,10 +106,10 @@ export function mountSettings(): TabHandle {
   const main = el("div", { class: "tab-main" });
   const scroll = el("div", { class: "settings-scroll" });
 
-  const headLabel = el("span", { text: t("set.title") });
-  const headFile = el("span", { class: "muted mono", text: t("set.file") });
+  const headLabel = el("span", { i18n: "set.title" });
+  const headFile = el("span", { class: "muted mono", i18n: "set.file" });
   const head = el("div", { class: "panel-head" }, headLabel, headFile);
-  const infoText = el("span", { text: t("set.info") });
+  const infoText = el("span", { i18n: "set.info" });
   const infoSchema = el("span", {
     class: "mono",
     text: "{ theme, language, recent_dirs, viewer: { inspector_open }, optimize: { steps: { prune, dedup, weld, join, textures, quantize, simplify, compress, animops }, per_model: { <sourcePath>: { textures: { overrides } } } } }",
@@ -127,7 +127,7 @@ export function mountSettings(): TabHandle {
     | { kind: "restarting"; manual: boolean; version: string }
     | { kind: "error"; message: string };
 
-  const updHead = el("span");
+  const updHead = el("span", { i18n: "upd.title" });
   const updVersion = el("div", { class: "hint" });
   const updStatus = el("div", { class: "hint", role: "status" });
   const updNotes = el("div", { class: "hint mono", style: { overflowWrap: "anywhere" } });
@@ -145,7 +145,6 @@ export function mountSettings(): TabHandle {
 
   /** Re-renders the panel from state (static labels + dynamic status). */
   function renderUpd(): void {
-    updHead.textContent = t("upd.title");
     updVersion.textContent = updInfo
       ? t("upd.current", {
           version: updInfo.version,
@@ -280,7 +279,7 @@ export function mountSettings(): TabHandle {
 
   /* ---------------------------------------------------------------- theme */
 
-  const themeHead = el("span");
+  const themeHead = el("span", { i18n: "set.theme" });
   const themeRow = el("div", { class: "segmented" });
   const themeButtons: Array<{ mode: ThemeMode; button: HTMLButtonElement }> = [];
   for (const [mode, label] of THEME_LABELS) {
@@ -296,7 +295,7 @@ export function mountSettings(): TabHandle {
 
   /* --------------------------------------------------------------- language */
 
-  const langHead = el("span");
+  const langHead = el("span", { i18n: "set.language" });
   const langRow = el("div", { class: "segmented" });
   const langButtons: Array<{ lang: Language; button: HTMLButtonElement }> = [];
   for (const [lang, label] of LANG_LABELS) {
@@ -304,7 +303,7 @@ export function mountSettings(): TabHandle {
     langButtons.push({ lang, button });
     langRow.append(button);
   }
-  const langHint = el("div", { class: "hint" });
+  const langHint = el("div", { class: "hint", i18n: "set.languageHint" });
   function syncLangButtons(): void {
     const active = languageMode();
     for (const entry of langButtons) entry.button.classList.toggle("active", entry.lang === active);
@@ -312,8 +311,8 @@ export function mountSettings(): TabHandle {
 
   /* ---------------------------------------------------- optimize defaults */
 
-  const defaultsHead = el("span");
-  const defaultsHint = el("div", { class: "hint" });
+  const defaultsHead = el("span", { i18n: "set.defaults" });
+  const defaultsHint = el("div", { class: "hint", i18n: "set.defaultsHint" });
   const defaultsBody = el("div", { class: "form" });
   let defaultsForm = buildOptimizeForm(defaultsBody, {
     get: () => getSettings().optimize.steps,
@@ -335,18 +334,18 @@ export function mountSettings(): TabHandle {
 
   /* ----------------------------------------------------------- JSON editor */
 
-  const jsonHead = el("span");
-  const jsonHint = el("div", { class: "hint" });
+  const jsonHead = el("span", { i18n: "set.jsonTitle" });
+  const jsonHint = el("div", { class: "hint", i18n: "set.jsonHint" });
   const json = el("textarea", {
     class: "settings-json",
     spellcheck: false,
-    title: t("set.jsonTitle"),
+    i18nTitle: "set.jsonTitle",
   });
   json.value = settingsToJson();
   const jsonError = el("div", { class: "settings-error" });
-  const applyBtn = el("button", { class: "primary", disabled: true });
-  const saveBtn = el("button");
-  const reloadBtn = el("button");
+  const applyBtn = el("button", { class: "primary", disabled: true, i18n: "set.applyJson" });
+  const saveBtn = el("button", { i18n: "set.saveNow" });
+  const reloadBtn = el("button", { i18n: "set.reloadFile" });
   const statusLine = el("span", { class: "hint muted", text: "" });
 
   /** Last persisted status (re-rendered on language switch). */
@@ -398,7 +397,7 @@ export function mountSettings(): TabHandle {
     resetEditor();
   });
 
-  const themeHint = el("div", { class: "hint" });
+  const themeHint = el("div", { class: "hint", i18n: "set.themeHint" });
   const updPanel = el(
     "div",
     { class: "panel" },
@@ -454,7 +453,7 @@ export function mountSettings(): TabHandle {
 
   /* ------------------------------------------------------- presets (zon) */
 
-  const presetsHead = el("span");
+  const presetsHead = el("span", { i18n: "set.presets" });
   const side = el("div", { class: "tab-side" });
   const listHost = el("div", { class: "panel-body" });
   const presetZon = el("textarea", {
@@ -463,12 +462,16 @@ export function mountSettings(): TabHandle {
   });
   presetZon.value = t("set.presetPick");
   presetZon.disabled = true;
-  const presetSaveBtn = el("button", { class: "small", disabled: true });
-  const presetReloadBtn = el("button", { class: "small", disabled: true });
+  const presetSaveBtn = el("button", { class: "small", disabled: true, i18n: "set.savePreset" });
+  const presetReloadBtn = el("button", {
+    class: "small",
+    disabled: true,
+    i18n: "set.reloadPreset",
+  });
   const presetStatus = el("span", { class: "hint muted", text: "" });
 
-  const schemaHead = el("span");
-  const schemaHint = el("div", { class: "hint" });
+  const schemaHead = el("span", { i18n: "set.schema" });
+  const schemaHint = el("div", { class: "hint", i18n: "set.schemaHint" });
   const schemaPre = el("pre", { class: "mono settings-schema", text: schemaSample() });
 
   const presetsPanel = el(
@@ -489,9 +492,8 @@ export function mountSettings(): TabHandle {
 
   root.append(main, side);
 
-  let entries: PresetEntry[] = [];
-  let active: string | null = null;
-  let activeKind: PresetEntry["kind"] = "builtin";
+  // Preset listing/selection lives on App (single owner); busy stays local.
+  const entries = (): PresetEntry[] => app.presets;
   let presetBusy = false;
 
   function setPresetStatus(text: string, warn = false): void {
@@ -501,25 +503,15 @@ export function mountSettings(): TabHandle {
 
   function renderList(): void {
     clear(listHost);
-    if (entries.length === 0) {
+    if (entries().length === 0) {
       listHost.append(el("div", { class: "muted", text: t("set.noPresets") }));
     }
-    for (const entry of entries) {
+    for (const entry of entries()) {
       listHost.append(
         el(
           "div",
           {
-            class: `item ${entry.name === active ? "selected" : ""}`,
-            style: {
-              display: "flex",
-              alignItems: "center",
-              gap: "6px",
-              padding: "4px 6px",
-              borderRadius: "4px",
-              cursor: "pointer",
-              fontFamily: "var(--mono)",
-              fontSize: "12px",
-            },
+            class: `item preset-item ${entry.name === app.activePreset ? "selected" : ""}`,
             onclick: () => void selectPreset(entry.name),
           },
           el("span", { class: "kind", text: entry.kind }),
@@ -531,18 +523,18 @@ export function mountSettings(): TabHandle {
 
   async function loadNames(): Promise<void> {
     try {
-      entries = await app.bridge.presets();
+      app.presets = await app.bridge.presets();
     } catch (err) {
       app.toast(t("set.presetsFail", { message: errMessage(err) }), "error");
-      entries = [];
+      app.presets = [];
     }
-    active = null;
+    app.activePreset = null;
     renderList();
   }
 
   async function selectPreset(name: string): Promise<void> {
-    active = name;
-    activeKind = entries.find((e) => e.name === name)?.kind ?? "builtin";
+    app.activePreset = name;
+    app.activePresetKind = entries().find((e) => e.name === name)?.kind ?? "builtin";
     renderList();
     presetZon.disabled = true;
     presetZon.value = t("set.presetLoading");
@@ -558,13 +550,14 @@ export function mountSettings(): TabHandle {
   }
 
   presetSaveBtn.addEventListener("click", async () => {
+    const active = app.activePreset;
     if (!active || presetBusy) return;
     presetBusy = true;
     presetSaveBtn.disabled = true;
     try {
       // User presets are JSON: validate + write the `.json` file like the
       // Optimize tab does; built-ins keep the legacy `.zon` write.
-      if (activeKind === "user") {
+      if (app.activePresetKind === "user") {
         await app.bridge.presetSaveJson(active, presetZon.value);
       } else {
         await app.bridge.presetSave(active, presetZon.value);
@@ -579,41 +572,28 @@ export function mountSettings(): TabHandle {
   });
 
   presetReloadBtn.addEventListener("click", () => {
-    if (active) void selectPreset(active);
+    if (app.activePreset) void selectPreset(app.activePreset);
   });
 
   /* -------------------------------------------------------------- wiring */
 
-  /** Applies the active dictionary to every static label in this tab. */
-  function syncStrings(): void {
-    headLabel.textContent = t("set.title");
-    headFile.textContent = t("set.file");
-    infoText.textContent = t("set.info");
-    themeHead.textContent = t("set.theme");
-    themeHint.textContent = t("set.themeHint");
-    langHead.textContent = t("set.language");
-    langHint.textContent = t("set.languageHint");
-    defaultsHead.textContent = t("set.defaults");
-    defaultsHint.textContent = t("set.defaultsHint");
-    jsonHead.textContent = t("set.jsonTitle");
-    jsonHint.textContent = t("set.jsonHint");
-    json.title = t("set.jsonTitle");
-    applyBtn.textContent = t("set.applyJson");
-    saveBtn.textContent = t("set.saveNow");
-    reloadBtn.textContent = t("set.reloadFile");
-    presetsHead.textContent = t("set.presets");
-    schemaHead.textContent = t("set.schema");
-    schemaHint.textContent = t("set.schemaHint");
-    presetSaveBtn.textContent = t("set.savePreset");
-    presetReloadBtn.textContent = t("set.reloadPreset");
+  /** Dynamic strings (status, preset text) the declarative binder cannot cover. */
+  function syncDynamic(): void {
     if (presetZon.disabled && presetZon.value.startsWith("//")) {
-      presetZon.value = active ? t("set.presetLoading") : t("set.presetPick");
+      presetZon.value = app.activePreset ? t("set.presetLoading") : t("set.presetPick");
     }
     statusLine.textContent =
       saveOk === null ? statusText(lastStatus) : saveOk ? t("set.savedNow") : t("set.saveFail");
     statusLine.className = lastStatus.state === "error" ? "hint settings-bad" : "hint muted";
     renderList();
     renderUpd();
+  }
+
+  function syncAll(): void {
+    bindI18n(root);
+    syncTheme();
+    syncLangButtons();
+    syncDynamic();
   }
 
   const offChange = onSettingsChange(() => {
@@ -631,30 +611,22 @@ export function mountSettings(): TabHandle {
   // Instant language switch: rebuild the shared step form, then re-render.
   const offLang = onLang(() => {
     buildDefaultsForm();
-    syncStrings();
-    syncTheme();
-    syncLangButtons();
+    syncAll();
     if (!dirty) json.value = settingsToJson();
-    if (entries.length === 0) void loadNames();
+    if (entries().length === 0) void loadNames();
   });
 
-  syncStrings();
-  syncTheme();
-  syncLangButtons();
-  renderUpd();
+  syncAll();
   void loadUpdInfo();
 
   return {
     el: root,
     activate: () => {
-      syncStrings();
-      syncTheme();
-      syncLangButtons();
-      renderUpd();
+      syncAll();
       defaultsForm.sync();
       if (!updInfo && !updBusy) void loadUpdInfo();
       if (!dirty) json.value = settingsToJson();
-      if (entries.length === 0) void loadNames();
+      if (entries().length === 0) void loadNames();
     },
     deactivate: () => {
       closeFieldHelp();

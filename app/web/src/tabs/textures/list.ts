@@ -1,7 +1,7 @@
 /** Textures tab: image list (rows, badges, selection). Stateless renders. */
 import { app } from "../../app";
 import { t } from "../../i18n";
-import { el, fmtBytes, clear, emptyState } from "../../ui";
+import { el, fmtBytes, clear, makeTable, openHintState } from "../../ui";
 import { describeTextureDeviation } from "../../settings";
 import type { ImageInfo } from "../../types";
 
@@ -83,19 +83,9 @@ export function renderTextureList(
     if (app.sourcePath) {
       listHost.append(el("div", { class: "empty", text: t("tex.noImages") }));
     } else if (app.viewPath) {
-      listHost.append(
-        emptyState(t("viewer.noSourceHint"), {
-          label: t("common.open"),
-          onClick: () => void app.pickAndOpen(),
-        }),
-      );
+      listHost.append(openHintState(() => void app.pickAndOpen(), "viewer.noSourceHint"));
     } else {
-      listHost.append(
-        emptyState(t("viewer.openHint"), {
-          label: t("common.open"),
-          onClick: () => void app.pickAndOpen(),
-        }),
-      );
+      listHost.append(openHintState(() => void app.pickAndOpen(), "viewer.openHint"));
     }
     return;
   }
@@ -134,27 +124,19 @@ export function renderTextureList(
       ),
     );
   }
-  const rows = body;
   listHost.append(
-    el(
-      "table",
-      { class: "texture-table" },
-      el(
-        "thead",
-        null,
-        el(
-          "tr",
-          null,
-          el("th", { text: t("tex.colNum") }),
-          el("th", { text: t("tex.colName") }),
-          el("th", { text: t("tex.colFormat") }),
-          el("th", { class: "num", text: t("tex.colSize") }),
-          el("th", { class: "num", text: t("tex.colDisk") }),
-          el("th", { class: "num", text: t("tex.colVram") }),
-          el("th", { text: "" }),
-        ),
-      ),
-      el("tbody", null, ...rows),
+    makeTable(
+      [
+        ["#", false, "tex.colNum"],
+        ["name", false, "tex.colName"],
+        ["format", false, "tex.colFormat"],
+        ["size", true, "tex.colSize"],
+        ["disk", true, "tex.colDisk"],
+        ["vram", true, "tex.colVram"],
+        ["", false],
+      ],
+      body,
+      "texture-table",
     ),
   );
 }

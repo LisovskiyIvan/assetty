@@ -9,7 +9,6 @@ import { el, fmtBytes, fmtSecs, clear, displayName } from "../../ui";
 import { bannerButton, revealButton } from "../../ui/banner";
 import {
   errMessage,
-  createSeq,
   isCancelledError,
   notifyExportError,
   notifyJobError,
@@ -17,11 +16,11 @@ import {
 } from "../../guards";
 import {
   claimJob,
+  createJobSession,
   getJob,
   jobLabelKey,
   onJobChange,
   releaseJob,
-  setJobCancelling,
 } from "../../jobs";
 import { getSettings, getTextureOverrides, textureOverridesCount } from "../../settings";
 import type { EncodeSettings, OptimizeResult } from "../../types";
@@ -76,8 +75,8 @@ export function buildApplyBar(): ApplyBarNodes {
   const applyActs = el("div", { class: "hint muted mono" });
   const overridesNote = el("div", { class: "hint muted mono" });
   const resultHost = el("div");
-  const applyHint = el("div", { class: "hint", text: t("tex.previewDry") });
-  const firstRunHint = el("div", { class: "hint", text: t("tex.firstRun") });
+  const applyHint = el("div", { class: "hint", i18n: "tex.previewDry" });
+  const firstRunHint = el("div", { class: "hint", i18n: "tex.firstRun" });
   const bar = el(
     "div",
     { class: "panel-body" },
@@ -137,11 +136,12 @@ export function createApplyFlow(nodes: ApplyBarNodes): ApplyFlow {
     resultHost,
   } = nodes;
 
-  const seq = createSeq();
+  /** Shared claim/release/timeout/cancel/generation helper. */
+  const session = createJobSession(APPLY_TIMEOUT_MS);
+  let jobToken = -1;
   let applyRunning = false;
   /** Cancel requested: the terminal done event is still pending. */
   let cancelling = false;
-  let applyTimer: ReturnType<typeof setTimeout> | null = null;
   let stopApplyProgress: (() => void) | null = null;
   /** Texture sub-progress for the in-flight apply (max kept, -1 = none). */
   let applyDone = -1;
@@ -279,15 +279,12 @@ export function createApplyFlow(nodes: ApplyBarNodes): ApplyFlow {
   }
 
   function stopApplyJob(): void {
-    if (applyTimer) {
-      clearTimeout(applyTimer);
-      applyTimer = null;
-    }
+    session.clearTimeout();
     stopApplyProgress?.();
     stopApplyProgress = null;
     applyRunning = false;
     cancelling = false;
-    releaseJob("apply");
+    session.end("apply");
     resetApplySub();
     sync();
   }
@@ -296,11 +293,8 @@ export function createApplyFlow(nodes: ApplyBarNodes): ApplyFlow {
    * keeps its claim — the terminal event still finalizes it. Only the
    * progress subscription (seq-gated) is dropped. */
   function reset(): void {
-    seq.bump();
-    if (!applyRunning && applyTimer) {
-      clearTimeout(applyTimer);
-      applyTimer = null;
-    }
+    session.bump();
+    if (!applyRunning) session.clearTimeout();
     stopApplyProgress?.();
     stopApplyProgress = null;
     if (!applyRunning && !exporting) resetApplySub();
@@ -441,12 +435,13 @@ export function createApplyFlow(nodes: ApplyBarNodes): ApplyFlow {
       notify(t("job.busyNote", { job: t(jobLabelKey(other.kind)) }), "error");
       return;
     }
-    const token = seq.next();
-    if (!claimJob("apply")) {
+    const token = session.begin("apply");
+    if (token === null) {
       const owner = getJob().kind;
       notify(t("job.busyNote", { job: t(jobLabelKey(owner ?? "apply")) }), "error");
       return;
     }
+    jobToken = token;
     applyRunning = true;
     cancelling = false;
     applyDone = -1;
@@ -463,7 +458,7 @@ export function createApplyFlow(nodes: ApplyBarNodes): ApplyFlow {
     const specJson = JSON.stringify({ steps: [{ textures: textureStep(override) }] });
     try {
       const call = await app.bridge.optimizeCustom(path, specJson, "desktop", (p) => {
-        if (seq.check(token) && applyRunning) {
+        if (session.check(token) && applyRunning) {
           setApplyStatus(
             cancelling ? t("job.cancelling") : `${p.step || t("opt.runningShort")} ${p.pct}%`,
           );
@@ -476,7 +471,7 @@ export function createApplyFlow(nodes: ApplyBarNodes): ApplyFlow {
           }
         }
       });
-      if (!seq.check(token) || !applyRunning) return; // superseded while awaiting
+      if (!session.check(token) || !applyRunning) return; // superseded while awaiting
       if (call.started) {
         stopApplyProgress = call.stopProgress;
         setApplyStatus(t("tex.stRunning"));
@@ -486,7 +481,7 @@ export function createApplyFlow(nodes: ApplyBarNodes): ApplyFlow {
       // Older hosts: the call itself returned the finished report.
       finishApply(call.result);
     } catch (err) {
-      if (!seq.check(token)) return;
+      if (!session.check(token)) return;
       stopApplyJob();
       setApplyStatus(t("common.failed"));
       notifyJobError(err, t("tex.applyBusy"), (message) => t("tex.applyFail", { message }));
@@ -496,14 +491,12 @@ export function createApplyFlow(nodes: ApplyBarNodes): ApplyFlow {
   /** Timeout never frees the gate: the terminal event is still owed, so keep
    * waiting (and keep Cancel available) instead of releasing prematurely. */
   function armApplyTimer(token: number): void {
-    if (applyTimer) clearTimeout(applyTimer);
-    applyTimer = setTimeout(() => {
-      applyTimer = null;
-      if (!seq.check(token) || !applyRunning) return;
+    session.armTimeout(token, () => {
+      if (!applyRunning) return;
       setApplyStatus(t("job.stillRunning"));
       notify(t("job.stillRunning"), "info");
       armApplyTimer(token);
-    }, APPLY_TIMEOUT_MS);
+    });
   }
 
   /**
@@ -515,25 +508,21 @@ export function createApplyFlow(nodes: ApplyBarNodes): ApplyFlow {
   async function cancel(): Promise<void> {
     if (!applyRunning || cancelling) return;
     cancelling = true;
-    setJobCancelling("apply", true);
     applyCancel.textContent = t("common.cancelling");
     applyCancel.disabled = true;
     setApplyStatus(t("job.cancelling"));
-    let accepted = false;
-    let failed = false;
-    try {
-      accepted = (await app.bridge.cancelJob()).cancelled;
-    } catch (err) {
-      failed = true;
-      notify(t("job.cancelFail", { message: errMessage(err) }), "error");
-    }
-    if (!applyRunning) return; // finished while the RPC flew
-    if (!accepted) {
+    const result = await session.requestCancel(
+      "apply",
+      jobToken,
+      () => app.bridge.cancelJob().then((res) => res.cancelled),
+      (err) => notify(t("job.cancelFail", { message: errMessage(err) }), "error"),
+    );
+    if (!result.active) return; // finished while the RPC flew
+    if (!result.accepted) {
       cancelling = false;
-      setJobCancelling("apply", false);
       sync(); // restores Cancel availability
       setApplyStatus(t("job.stillRunning"));
-      if (!failed) notify(t("job.stillRunning"), "info");
+      if (!result.failed) notify(t("job.stillRunning"), "info");
     }
   }
 
@@ -578,14 +567,11 @@ export function createApplyFlow(nodes: ApplyBarNodes): ApplyFlow {
   /** Dispose path: like reset() but without touching bar DOM. An in-flight
    * gate is never freed here — the backend still owns it. */
   function teardown(): void {
-    seq.bump();
+    session.bump();
     stopApplyProgress?.();
     stopApplyProgress = null;
     if (applyRunning || exporting) return;
-    if (applyTimer) {
-      clearTimeout(applyTimer);
-      applyTimer = null;
-    }
+    session.clearTimeout();
     clearExportTimer();
     applyDone = -1;
     applyTotal = 0;

@@ -1612,6 +1612,18 @@ input[type="range"] {
   color: var(--text-dim);
 }
 
+/* Settings tab preset rows (moved out of inline styles). */
+.preset-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
 /* --- preset quick row --- */
 .preset-row {
   display: flex;

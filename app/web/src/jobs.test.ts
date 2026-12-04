@@ -1,11 +1,13 @@
 /**
  * Focused unit tests for the job-gate mirror (jobs.ts): claim/release
- * lifecycle, cancelling flag, change notifications, and the neutral
- * cancelled-error matcher. Run with `bun test` (no extra dependencies).
+ * lifecycle, cancelling flag, change notifications, the shared job session
+ * (generation/timeout/cancel) and the neutral cancelled-error matcher.
+ * Run with `bun test` (no extra dependencies).
  */
 import { describe, expect, test } from "bun:test";
 import {
   claimJob,
+  createJobSession,
   getJob,
   isCancelledError,
   isJobBusy,
@@ -95,6 +97,82 @@ describe("job mirror lifecycle", () => {
     snap.kind = null;
     expect(getJob().kind).toBe("optimize");
     releaseJob("optimize");
+  });
+});
+
+describe("createJobSession", () => {
+  test("claim + generation + release mirror the shared gate", () => {
+    reset();
+    const session = createJobSession();
+    const token = session.begin("optimize");
+    if (token === null) throw new Error("begin failed");
+    expect(session.check(token)).toBe(true);
+    expect(session.begin("encode")).toBe(null);
+    expect(session.check(token - 1)).toBe(false);
+    session.end("optimize");
+    expect(getJob().kind).toBe(null);
+  });
+
+  test("bump invalidates replies without freeing the gate", () => {
+    reset();
+    const session = createJobSession();
+    const token = session.begin("encode");
+    if (token === null) throw new Error("begin failed");
+    session.bump();
+    expect(session.check(token)).toBe(false);
+    expect(getJob().kind).toBe("encode");
+    session.end("encode");
+  });
+
+  test("cancel sets/clears the flag only while the owner is active", async () => {
+    reset();
+    const session = createJobSession();
+    const token = session.begin("apply");
+    if (token === null) throw new Error("begin failed");
+    const refused = await session.requestCancel("apply", token, async () => false);
+    expect(refused).toEqual({ accepted: false, failed: false, active: true });
+    expect(getJob().cancelling).toBe(false);
+    const accepted = await session.requestCancel("apply", token, async () => true);
+    expect(accepted.accepted).toBe(true);
+    expect(getJob().cancelling).toBe(true);
+    session.end("apply");
+  });
+
+  test("cancel RPC failure is reported without dropping the gate", async () => {
+    reset();
+    const session = createJobSession();
+    const token = session.begin("lods");
+    if (token === null) throw new Error("begin failed");
+    const errors: unknown[] = [];
+    const result = await session.requestCancel(
+      "lods",
+      token,
+      async () => {
+        throw new Error("cancel failed");
+      },
+      (err) => errors.push(err),
+    );
+    expect(result).toEqual({ accepted: false, failed: true, active: true });
+    expect(errors.length).toBe(1);
+    expect(getJob().kind).toBe("lods");
+    session.end("lods");
+  });
+
+  test("timeout re-arms only for the current generation", async () => {
+    reset();
+    const session = createJobSession(5);
+    const token = session.begin("optimize");
+    if (token === null) throw new Error("begin failed");
+    let ticks = 0;
+    session.armTimeout(token, () => ticks++);
+    await new Promise((resolve) => setTimeout(resolve, 18));
+    expect(ticks > 0).toBe(true);
+    session.bump();
+    const before = ticks;
+    await new Promise((resolve) => setTimeout(resolve, 12));
+    expect(ticks).toBe(before);
+    session.clearTimeout();
+    session.end("optimize");
   });
 });
 

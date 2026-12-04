@@ -18,6 +18,7 @@ import {
   normalizeOptimizeDone,
   normalizePreviewDone,
   parseMaybeJson,
+  subscribeBridge,
   watchProgress,
 } from "./events";
 import type { ProgressEvent } from "./types";
@@ -315,5 +316,58 @@ describe("watchProgress", () => {
     expect(events[1]).toEqual({ step: "done", pct: 100, sub: { label: "", done: 1, total: 0 } });
     const noop = watchProgress(() => () => {});
     expect(noop()).toBe(undefined);
+  });
+});
+
+describe("subscribeBridge single DOM bus", () => {
+  test("one native subscription feeds all subscribers; both DOM names still work", () => {
+    type Handler = (event: Event) => void;
+    const listeners = new Map<string, Set<Handler>>();
+    const fakeWindow = {
+      addEventListener(name: string, cb: Handler) {
+        const set = listeners.get(name) ?? new Set<Handler>();
+        set.add(cb);
+        listeners.set(name, set);
+      },
+      removeEventListener(name: string, cb: Handler) {
+        listeners.get(name)?.delete(cb);
+      },
+      dispatchEvent(event: Event) {
+        for (const cb of Array.from(listeners.get(event.type) ?? [])) cb(event);
+        return true;
+      },
+    };
+    const g = globalThis as unknown as { window?: unknown };
+    const previous = g.window;
+    g.window = fakeWindow;
+    try {
+      let nativeSubs = 0;
+      const nativeEmit: { fn?: (payload: unknown) => void } = {};
+      const native = {
+        source: "test",
+        methods: [] as string[],
+        call: async () => undefined,
+        on: (_event: string, cb: (payload: unknown) => void) => {
+          nativeSubs++;
+          nativeEmit.fn = cb;
+          return () => {};
+        },
+      };
+      const seen: unknown[] = [];
+      const off1 = subscribeBridge(native, "optimizeDone", (p) => seen.push(p));
+      const off2 = subscribeBridge(native, "optimizeDone", (p) => seen.push(p));
+      expect(nativeSubs).toBe(1);
+      nativeEmit.fn?.({ ok: true });
+      expect(seen).toEqual([{ ok: true }, { ok: true }]);
+      // Legacy DOM delivery: prefixed and bare events feed the same handlers.
+      fakeWindow.dispatchEvent(new CustomEvent("optimizeDone", { detail: { ok: false } }));
+      expect(seen.length).toBe(4);
+      off1();
+      off2();
+      nativeEmit.fn?.({ ok: true });
+      expect(seen.length).toBe(4);
+    } finally {
+      g.window = previous;
+    }
   });
 });
