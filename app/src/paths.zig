@@ -1,16 +1,50 @@
 //! Installed macOS apps keep user data outside the application bundle.
 //! Raw/development binaries and the CLI retain their existing working paths.
+//!
+//! `state` is the single owner of process-wide app state: the output/settings
+//! locations, the open-source queue, and this window's window/view handles.
+//! `native_open` and `backend` read and write it through this module instead
+//! of keeping parallel globals. The path fields are written once by
+//! `prepare()` before any worker thread spawns; the queue/window fields are
+//! main-thread only.
 const std = @import("std");
 const builtin = @import("builtin");
 const nanoui = @import("nanoui");
 
-/// Written once by `prepare()` before any worker thread spawns, read-only
-/// afterwards: `app.main` calls `prepare` before the window (and therefore any
-/// background job) exists, so no worker can observe a half-written value.
-/// Assign only in `prepare()` — never from a worker or a binding.
-pub var output_dir: []const u8 = ".zig-cache/assetty-app";
-/// Same contract as `output_dir`: set once in `prepare()`, only read later.
-pub var settings_file: []const u8 = "assetty.settings.json";
+pub const State = struct {
+    /// Written once by `prepare()`, read-only afterwards: `app.main` calls
+    /// `prepare` before the window (and any background job) exists.
+    output_dir: []const u8 = ".zig-cache/assetty-app",
+    /// Same contract as `output_dir`: set once in `prepare()`, only read later.
+    settings_file: []const u8 = "assetty.settings.json",
+
+    /// Document-open requests waiting for the page. The first allocator seen
+    /// (`install` or `enqueue`) owns every queued copy.
+    pending_sources: std.ArrayList([]u8) = .empty,
+    sources_gpa: ?std.mem.Allocator = null,
+    installed: bool = false,
+
+    /// The page window and its current view/page identity. Set once when the
+    /// window is created; the identity is compared (never dereferenced) when
+    /// a background job wants to know whether the window is still alive.
+    window: ?*nanoui.Window = null,
+    view: ?*const anyopaque = null,
+};
+
+pub var state: State = .{};
+
+/// Drops the pending source queue and window/view handles; resets for reuse.
+pub fn reset() void {
+    if (state.sources_gpa) |g| {
+        for (state.pending_sources.items) |p| g.free(p);
+        state.pending_sources.deinit(g);
+    }
+    state.pending_sources = .empty;
+    state.sources_gpa = null;
+    state.installed = false;
+    state.window = null;
+    state.view = null;
+}
 
 pub fn prepare(init: std.process.Init) !void {
     if (builtin.os.tag != .macos) return;
@@ -31,8 +65,8 @@ pub fn prepare(init: std.process.Init) !void {
 
     const data_z = try a.dupeSentinel(u8, data, 0);
     if (std.c.chdir(data_z) != 0) return error.ApplicationDataUnavailable;
-    output_dir = results;
-    settings_file = try std.fs.path.join(a, &.{ data, "assetty.settings.json" });
+    state.output_dir = results;
+    state.settings_file = try std.fs.path.join(a, &.{ data, "assetty.settings.json" });
 }
 
 fn bundleParent(exe: []const u8) ?[]const u8 {

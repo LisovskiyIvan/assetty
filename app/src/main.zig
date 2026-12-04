@@ -15,6 +15,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const nanoui = @import("nanoui");
 const native_open = @import("native_open.zig");
+const paths = @import("paths.zig");
 
 const has_page = nanoui.Call != void;
 
@@ -74,6 +75,10 @@ fn runPage(init: std.process.Init) !u8 {
             .assets = assets.list,
         } },
     });
+    // One state owner for this window: sources queued by the OS are drained
+    // through `paths.state`, and its window/view handles live there too.
+    paths.state.window = w;
+    paths.state.view = if (w.page) |p| @ptrCast(p) else null;
 
     // No runtime webview (Windows without the WebView2 runtime, Linux without
     // WebKitGTK 2.40+): nanoui keeps the window but shows its own notice view

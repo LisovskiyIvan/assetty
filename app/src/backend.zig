@@ -54,10 +54,10 @@ const job_gpa: std.mem.Allocator = std.heap.c_allocator;
 /// for photos, which is what the preview pane shows anyway.
 const preview_max_dim: u32 = 1024;
 
-/// Output and settings locations live in `paths.zig` (`pub var`, set by
-/// `app.main` for the bundle before workers start): `paths.output_dir`
+/// Output and settings locations live in `paths.zig`'s single `state` owner
+/// (set by `app.main` for the bundle before workers start): `paths.state.output_dir`
 /// (where the app drops its outputs, relative to the working directory) and
-/// `paths.settings_file` (the opaque, frontend-owned settings file the
+/// `paths.state.settings_file` (the opaque, frontend-owned settings file the
 /// backend never interprets). Tests keep asserting the default values.
 const paths = @import("paths.zig");
 
@@ -431,13 +431,13 @@ pub const Backend = struct {
     /// when the file is absent or does not hold valid JSON. The schema is the
     /// frontend's business.
     pub fn settingsLoad(self: *Backend, call: *Call) !json.Raw {
-        return self.settingsLoadFrom(call.arena, paths.settings_file);
+        return self.settingsLoadFrom(call.arena, paths.state.settings_file);
     }
 
     /// Validates `text` as JSON and replaces the settings file atomically:
     /// `{"ok":true}` or `{"error":".."}`.
     pub fn settingsSave(self: *Backend, call: *Call, text: []const u8) !json.Raw {
-        return self.settingsSaveTo(call.arena, paths.settings_file, text);
+        return self.settingsSaveTo(call.arena, paths.state.settings_file, text);
     }
 
     // ---- update -----------------------------------------------------------
@@ -451,10 +451,11 @@ pub const Backend = struct {
 
     /// Compares this build to the release feed's manifest: `{"available",
     /// "current","version","asset","download_url","notes_url"}` or
-    /// `{"error":..}` when the feed is unreachable. Synchronous (curl,
-    /// 30s cap) — the button awaits it directly.
+    /// `{"error":..}` when the feed is unreachable. The network work runs on
+    /// an existing job worker; the binding waits for its canonical reply,
+    /// which keeps the TS bridge's `assertUpdateCheck` contract byte-for-byte.
     pub fn updateCheck(self: *Backend, call: *Call) !json.Raw {
-        return self.updateCheckImpl(call.arena, null);
+        return self.updateViaJob(call.arena, .update_check, Target.of(call.window), .{});
     }
 
     /// Downloads the newer release, verifies, installs over this program,
@@ -463,10 +464,41 @@ pub const Backend = struct {
     /// `{"installed":false,...,"restarted":false}` when already current;
     /// `{"error":..}` on failure. `restarted` is false when the new program
     /// could not be spawned — the install still stands, the user relaunches
-    /// by hand. Synchronous — the UI blocks during download, like it does
-    /// for a native file dialog.
+    /// by hand. Like `updateCheck`, the work owns a job worker; the reply
+    /// shape is unchanged.
     pub fn updateApply(self: *Backend, call: *Call) !json.Raw {
-        return self.updateApplyImpl(call.arena, Target.of(call.window), null, null, null);
+        return self.updateViaJob(call.arena, .update_apply, Target.of(call.window), .{});
+    }
+
+    /// Runs the update work on the job worker and hands back the same JSON
+    /// the direct impl returns. `UpdateWait` is stack-owned by this binding;
+    /// the worker transfers the reply text to it before the caller wakes.
+    fn updateViaJob(
+        self: *Backend,
+        a: std.mem.Allocator,
+        kind: JobKind,
+        target: Target,
+        spec: UpdateSpec,
+    ) !json.Raw {
+        var wait: UpdateWait = .{};
+        const job = self.spawn(target, kind, "", null, 0, null, null, .{
+            .update = .{ .spec = spec, .wait = &wait },
+        }) catch |err| switch (err) {
+            error.Busy => return json.errorRaw(a, "busy", .{}),
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SpawnFailed => return json.errorRaw(a, "cannot start a worker thread", .{}),
+        };
+        _ = job;
+        wait.mutex.lockUncancelable(self.io);
+        while (!wait.done) wait.cond.waitUncancelable(self.io, &wait.mutex);
+        const reply = wait.reply;
+        const err_text: []const u8 = wait.err_text();
+        wait.mutex.unlock(self.io);
+        if (reply) |text| {
+            defer job_gpa.free(text);
+            return json.raw(try a.dupe(u8, text));
+        }
+        return json.errorRaw(a, "{s}", .{err_text});
     }
 
     // ---- implementations --------------------------------------------------
@@ -477,6 +509,56 @@ pub const Backend = struct {
             if (std.ascii.endsWithIgnoreCase(name, ext)) return true;
         }
         return false;
+    }
+
+    fn isModelExtension(name: []const u8) bool {
+        return std.ascii.endsWithIgnoreCase(name, ".glb") or std.ascii.endsWithIgnoreCase(name, ".gltf");
+    }
+
+    /// How `openSources` reads a source list. `.auto` is the picker (one
+    /// model path wins; several files become a texture session), `.model`
+    /// is `dropFile` (the saved drop is always opened as a model), `.images`
+    /// is a folder or a texture drop (paths/decoded bytes are images).
+    const OpenMode = enum { auto, model, images };
+
+    /// The one open flow: picker result, cancel, folder and drop all end
+    /// here. Empty is cancel (`{"path":null}`); a single model path is
+    /// validated and passed through; anything else is read as images into
+    /// one synthetic GLB session. `empty_message` is the caller's reason
+    /// when no usable image was found.
+    fn openSources(
+        self: *Backend,
+        a: std.mem.Allocator,
+        sources: []const []const u8,
+        mode: OpenMode,
+        empty_message: []const u8,
+    ) !json.Raw {
+        if (sources.len == 0) return pathResultRaw(a, null);
+        if (mode == .model) return pathResultRaw(a, sources[0]);
+        if (mode == .auto and sources.len == 1 and isModelExtension(sources[0])) {
+            _ = std.Io.Dir.cwd().statFile(self.io, sources[0], .{}) catch |err|
+                return json.errorRaw(a, "{s}: {s}", .{ sources[0], @errorName(err) });
+            return pathResultRaw(a, sources[0]);
+        }
+
+        var images: std.ArrayList(core.synthetic.ImageEntry) = .empty;
+        defer images.deinit(a);
+        for (sources) |p| {
+            if (!isImageExtension(p)) continue;
+            const data = std.Io.Dir.cwd().readFileAlloc(self.io, p, a, .limited(max_load_bytes)) catch continue;
+            try images.append(a, .{ .name = std.fs.path.basename(p), .data = data });
+        }
+        return self.openImageSources(a, images.items, empty_message);
+    }
+
+    fn openImageSources(
+        self: *Backend,
+        a: std.mem.Allocator,
+        images: []const core.synthetic.ImageEntry,
+        empty_message: []const u8,
+    ) !json.Raw {
+        if (images.len == 0) return json.errorRaw(a, "{s}", .{empty_message});
+        return self.saveTextureSessionGlb(a, images);
     }
 
     fn openDialogImpl(self: *Backend, a: std.mem.Allocator, dir: ?[]const u8) !json.Raw {
@@ -494,12 +576,7 @@ pub const Backend = struct {
         defer {
             if (selected) |p| nanoui.dialog.freePaths(self.gpa, p);
         }
-        if (selected == null or selected.?.len == 0) return pathResultRaw(a, null);
-        const picked_paths = selected.?;
-        if (picked_paths.len == 1 and (std.ascii.endsWithIgnoreCase(picked_paths[0], ".glb") or std.ascii.endsWithIgnoreCase(picked_paths[0], ".gltf"))) {
-            return pathResultRaw(a, picked_paths[0]);
-        }
-        return self.createTextureSessionFromPaths(a, picked_paths);
+        return self.openSources(a, selected orelse &.{}, .auto, "no supported textures found in selection");
     }
 
     fn openFolderDialogImpl(self: *Backend, a: std.mem.Allocator, dir: ?[]const u8) !json.Raw {
@@ -514,49 +591,20 @@ pub const Backend = struct {
             if (selected) |p| nanoui.dialog.freePaths(self.gpa, p);
         }
         if (selected == null or selected.?.len == 0) return pathResultRaw(a, null);
-        return self.createTextureSessionFromFolder(a, selected.?[0]);
-    }
-
-    fn createTextureSessionFromPaths(self: *Backend, a: std.mem.Allocator, paths_list: []const []const u8) !json.Raw {
-        var images: std.ArrayList(core.synthetic.ImageEntry) = .empty;
-        defer images.deinit(a);
-
-        for (paths_list) |p| {
-            if (!isImageExtension(p)) continue;
-            const data = std.Io.Dir.cwd().readFileAlloc(self.io, p, a, .limited(max_load_bytes)) catch continue;
-            const basename = std.fs.path.basename(p);
-            try images.append(a, .{ .name = basename, .data = data });
-        }
-
-        if (images.items.len == 0) {
-            return json.errorRaw(a, "no supported textures found in selection", .{});
-        }
-
-        return self.saveTextureSessionGlb(a, images.items);
-    }
-
-    fn createTextureSessionFromFolder(self: *Backend, a: std.mem.Allocator, folder: []const u8) !json.Raw {
-        var images: std.ArrayList(core.synthetic.ImageEntry) = .empty;
-        defer images.deinit(a);
-
+        const folder = selected.?[0];
         var d = std.Io.Dir.cwd().openDir(self.io, folder, .{ .iterate = true }) catch |err|
             return json.errorRaw(a, "open dir {s}: {s}", .{ folder, @errorName(err) });
         defer d.close(self.io);
-
+        var paths_list: std.ArrayList([]const u8) = .empty;
+        defer paths_list.deinit(a);
         var it = d.iterate();
         while (it.next(self.io) catch null) |e| {
             if (e.kind != .file and e.kind != .sym_link) continue;
             if (!isImageExtension(e.name)) continue;
-            const file_path = try std.fs.path.join(a, &.{ folder, e.name });
-            const data = std.Io.Dir.cwd().readFileAlloc(self.io, file_path, a, .limited(max_load_bytes)) catch continue;
-            try images.append(a, .{ .name = try a.dupe(u8, e.name), .data = data });
+            try paths_list.append(a, try std.fs.path.join(a, &.{ folder, e.name }));
         }
-
-        if (images.items.len == 0) {
-            return json.errorRaw(a, "no supported images found in folder: {s}", .{folder});
-        }
-
-        return self.saveTextureSessionGlb(a, images.items);
+        const message = try std.fmt.allocPrint(a, "no supported images found in folder: {s}", .{folder});
+        return self.openSources(a, paths_list.items, .images, message);
     }
 
     fn saveTextureSessionGlb(self: *Backend, a: std.mem.Allocator, images: []const core.synthetic.ImageEntry) !json.Raw {
@@ -567,7 +615,7 @@ pub const Backend = struct {
         const rel = try std.fmt.allocPrint(
             a,
             "{s}/drops/{d}_textures.glb",
-            .{ paths.output_dir, @divTrunc(nanos, std.time.ns_per_ms) },
+            .{ paths.state.output_dir, @divTrunc(nanos, std.time.ns_per_ms) },
         );
         const parent = std.fs.path.dirname(rel) orelse return json.errorRaw(a, "bad session path", .{});
         std.Io.Dir.cwd().createDirPath(self.io, parent) catch |err|
@@ -580,20 +628,17 @@ pub const Backend = struct {
     }
 
     const DroppedItem = struct { name: []const u8, b64: []const u8 };
+    const TextureDrop = struct { files: []const DroppedItem };
 
+    /// Canonical bridge shape only: `{"files":[{"name","b64"}, ...]}`.
+    /// The old bare-array form is not accepted any more — the web bridge
+    /// always sends the wrapper, so a different shape is a host-contract
+    /// error, not something to guess around.
     fn dropTexturesImpl(self: *Backend, a: std.mem.Allocator, payload_json: []const u8) !json.Raw {
-        const Parsed = struct {
-            files: []const DroppedItem,
-        };
-        if (std.json.parseFromSlice(Parsed, a, payload_json, .{ .ignore_unknown_fields = true })) |parsed| {
-            return self.buildSessionFromDroppedItems(a, parsed.value.files);
-        } else |_| {
-            if (std.json.parseFromSlice([]const DroppedItem, a, payload_json, .{ .ignore_unknown_fields = true })) |parsed_arr| {
-                return self.buildSessionFromDroppedItems(a, parsed_arr.value);
-            } else |err| {
-                return json.errorRaw(a, "invalid dropTextures payload: {s}", .{@errorName(err)});
-            }
-        }
+        var parsed = std.json.parseFromSlice(TextureDrop, a, payload_json, .{ .ignore_unknown_fields = true }) catch |err|
+            return json.errorRaw(a, "invalid dropTextures payload: {s}", .{@errorName(err)});
+        defer parsed.deinit();
+        return self.buildSessionFromDroppedItems(a, parsed.value.files);
     }
 
     fn buildSessionFromDroppedItems(self: *Backend, a: std.mem.Allocator, items: []const DroppedItem) !json.Raw {
@@ -608,11 +653,7 @@ pub const Backend = struct {
             try images.append(a, .{ .name = safe_name, .data = bytes });
         }
 
-        if (images.items.len == 0) {
-            return json.errorRaw(a, "no valid images in drop", .{});
-        }
-
-        return self.saveTextureSessionGlb(a, images.items);
+        return self.openImageSources(a, images.items, "no valid images in drop");
     }
 
     fn exportTextureImpl(
@@ -721,7 +762,7 @@ pub const Backend = struct {
         const rel = try std.fmt.allocPrint(
             a,
             "{s}/drops/{d}_{s}",
-            .{ paths.output_dir, @divTrunc(nanos, std.time.ns_per_ms), safe },
+            .{ paths.state.output_dir, @divTrunc(nanos, std.time.ns_per_ms), safe },
         );
         const parent = std.fs.path.dirname(rel) orelse return json.errorRaw(a, "bad drop path", .{});
         std.Io.Dir.cwd().createDirPath(self.io, parent) catch |err|
@@ -730,7 +771,7 @@ pub const Backend = struct {
             return json.errorRaw(a, "{s}: {s}", .{ rel, @errorName(err) });
         const abs = std.Io.Dir.cwd().realPathFileAlloc(self.io, rel, a) catch |err|
             return json.errorRaw(a, "{s}: {s}", .{ rel, @errorName(err) });
-        return pathResultRaw(a, abs);
+        return self.openSources(a, &.{abs}, .model, "invalid drop");
     }
 
     fn pickSavePathImpl(self: *Backend, a: std.mem.Allocator, name: ?[]const u8) !json.Raw {
@@ -827,58 +868,6 @@ pub const Backend = struct {
         return json.raw(try aw.toOwnedSlice());
     }
 
-    fn optimizeImpl(
-        self: *Backend,
-        a: std.mem.Allocator,
-        window: ?*nanoui.Window,
-        path: []const u8,
-        preset_spec: []const u8,
-    ) !json.Raw {
-        const resolved = resolvePresetOrMessage(self.io, a, preset_spec);
-        const p = switch (resolved) {
-            .preset => |p2| p2,
-            .err => |msg| return json.errorRaw(a, "{s}", .{msg}),
-        };
-        return self.pipelineReply(a, window, path, p);
-    }
-
-    fn optimizeCustomImpl(
-        self: *Backend,
-        a: std.mem.Allocator,
-        window: ?*nanoui.Window,
-        path: []const u8,
-        spec: []const u8,
-    ) !json.Raw {
-        const resolved = specPresetOrMessage(a, spec);
-        const p = switch (resolved) {
-            .preset => |p2| p2,
-            .err => |msg| return json.errorRaw(a, "{s}", .{msg}),
-        };
-        return self.pipelineReply(a, window, path, p);
-    }
-
-    /// Runs the pipeline right here, on the calling thread: the synchronous
-    /// entry point the tests (and any non-UI caller) use.
-    fn pipelineReply(
-        self: *Backend,
-        a: std.mem.Allocator,
-        window: ?*nanoui.Window,
-        path: []const u8,
-        p: core.preset.Preset,
-    ) !json.Raw {
-        var sink: WindowSink = undefined;
-        const sinks: Sinks = if (window) |w| blk: {
-            sink = .{ .window = w };
-            break :blk sink.sinks();
-        } else .{};
-        return switch (self.runPipeline(a, path, p, sinks, null)) {
-            .done => |d| d.report,
-            .failed => |msg| json.errorRaw(a, "{s}", .{msg}),
-            .cancelled => json.errorRaw(a, "Cancelled", .{}),
-            .out_of_memory => error.OutOfMemory,
-        };
-    }
-
     /// The shared tail of `optimize`/`optimizeCustom`: run `p` into
     /// `.zig-cache/assetty-app/opt_<ts>.glb`, report through `sinks`, format
     /// the JSON. Every allocation comes from `a`.
@@ -891,9 +880,9 @@ pub const Backend = struct {
         cancel: ?*const std.atomic.Value(bool),
     ) PipelineOutcome {
         const nanos: u64 = @intCast(@max(0, std.Io.Clock.real.now(self.io).nanoseconds));
-        const out_path = std.fmt.allocPrint(a, "{s}/opt_{d}.glb", .{ paths.output_dir, nanos }) catch
+        const out_path = std.fmt.allocPrint(a, "{s}/opt_{d}.glb", .{ paths.state.output_dir, nanos }) catch
             return .out_of_memory;
-        std.Io.Dir.cwd().createDirPath(self.io, paths.output_dir) catch |err| {
+        std.Io.Dir.cwd().createDirPath(self.io, paths.state.output_dir) catch |err| {
             const msg = std.fmt.allocPrint(a, "out dir: {s}", .{@errorName(err)}) catch return .out_of_memory;
             sinks.logFmt("optimize failed: {s}", .{msg});
             return .{ .failed = msg };
@@ -1277,7 +1266,7 @@ pub const Backend = struct {
         // `{"error":..}` instead of an event a second later.
         _ = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch |err|
             return json.errorRaw(a, "{s}: {s}", .{ path, @errorName(err) });
-        _ = self.spawn(target, kind, path, p, index, extra, null) catch |err| switch (err) {
+        _ = self.spawn(target, kind, path, p, index, extra, null, .{}) catch |err| switch (err) {
             error.Busy => return json.errorRaw(a, "busy", .{}),
             error.OutOfMemory => return error.OutOfMemory,
             error.SpawnFailed => return json.errorRaw(a, "cannot start a worker thread", .{}),
@@ -1299,7 +1288,7 @@ pub const Backend = struct {
         if (self.busy()) return json.errorRaw(a, "busy", .{});
         _ = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch |err|
             return json.errorRaw(a, "{s}: {s}", .{ path, @errorName(err) });
-        _ = self.spawn(target, .optimize_lods, path, p, 0, null, ladder) catch |err| switch (err) {
+        _ = self.spawn(target, .optimize_lods, path, p, 0, null, ladder, .{}) catch |err| switch (err) {
             error.Busy => return json.errorRaw(a, "busy", .{}),
             error.OutOfMemory => return error.OutOfMemory,
             error.SpawnFailed => return json.errorRaw(a, "cannot start a worker thread", .{}),
@@ -1330,6 +1319,7 @@ pub const Backend = struct {
         index: u32,
         extra: ?[]const u8,
         ratios: ?[]const f32,
+        options: SpawnOptions,
     ) SpawnError!*Job {
         self.job_lock.lock();
         defer self.job_lock.unlock();
@@ -1356,6 +1346,23 @@ pub const Backend = struct {
         errdefer {
             if (ratios_copy) |copy| gpa.free(copy);
         }
+        // Update jobs carry a deep copy of their feed/exe/cache overrides and
+        // a pointer to the caller's stack wait slot (valid until signalled).
+        var update_copy: ?UpdateJob = null;
+        if (options.update) |u| {
+            const spec = u.spec;
+            update_copy = .{
+                .spec = .{
+                    .feed = if (spec.feed) |s| try gpa.dupe(u8, s) else null,
+                    .exe = if (spec.exe) |s| try gpa.dupe(u8, s) else null,
+                    .cache = if (spec.cache) |s| try gpa.dupe(u8, s) else null,
+                },
+                .wait = u.wait,
+            };
+        }
+        errdefer {
+            if (update_copy) |u| u.spec.deinit(gpa);
+        }
 
         const job = try gpa.create(Job);
         errdefer gpa.destroy(job);
@@ -1370,6 +1377,7 @@ pub const Backend = struct {
             .preset = preset_copy,
             .arg = extra_copy,
             .ratios = ratios_copy,
+            .update = update_copy,
         };
 
         // The gate is closed before the worker exists: a job that finishes
@@ -1424,7 +1432,66 @@ const started_reply = "{\"started\":true}";
 const cancelled_reply_yes = "{\"cancelled\":true}";
 const cancelled_reply_no = "{\"cancelled\":false}";
 
-const JobKind = enum { optimize, optimize_lods, texture_encode, texture_preview, export_file };
+const JobKind = enum {
+    optimize,
+    optimize_lods,
+    texture_encode,
+    texture_preview,
+    export_file,
+    /// The updater's network/verification/install work. Unlike the others
+    /// these jobs do not emit an event: the binding returns their canonical
+    /// JSON reply, so the TS bridge never sees a new wire shape.
+    update_check,
+    update_apply,
+};
+
+/// Overrides for the updater workers; nulls mean the impl's live defaults.
+const UpdateSpec = struct {
+    feed: ?[]const u8 = null,
+    exe: ?[]const u8 = null,
+    cache: ?[]const u8 = null,
+
+    fn deinit(self: UpdateSpec, gpa: std.mem.Allocator) void {
+        if (self.feed) |s| gpa.free(s);
+        if (self.exe) |s| gpa.free(s);
+        if (self.cache) |s| gpa.free(s);
+    }
+};
+
+const UpdateJob = struct {
+    spec: UpdateSpec,
+    wait: *UpdateWait,
+};
+
+const SpawnOptions = struct {
+    update: ?UpdateJob = null,
+};
+
+/// The binding's stack slot. The worker owns the reply text until it
+/// transfers the pointer here under `mutex`; the binding then copies it into
+/// its own arena and frees the job-owned text.
+const UpdateWait = struct {
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    done: bool = false,
+    reply: ?[]const u8 = null,
+    err_buf: [512]u8 = undefined,
+    err_len: usize = 0,
+
+    fn setError(self: *UpdateWait, comptime fmt: []const u8, args: anytype) void {
+        const written = std.fmt.bufPrint(&self.err_buf, fmt, args) catch {
+            const fallback = "update failed";
+            @memcpy(self.err_buf[0..fallback.len], fallback);
+            self.err_len = fallback.len;
+            return;
+        };
+        self.err_len = written.len;
+    }
+
+    fn err_text(self: *const UpdateWait) []const u8 {
+        return self.err_buf[0..self.err_len];
+    }
+};
 
 /// Guards `Backend.job`. Critical sections are a pointer compare, so a spin
 /// lock is plenty (and `std.Io.Mutex` would need an `Io` in a `.c` callback).
@@ -1487,34 +1554,6 @@ const Sinks = struct {
         var buf: [1024]u8 = undefined;
         const line = std.fmt.bufPrint(&buf, fmt, args) catch return;
         f(self.log_ctx, line);
-    }
-};
-
-/// Sinks that emit on the calling thread: bound methods and tests.
-const WindowSink = struct {
-    window: *nanoui.Window,
-
-    fn sinks(self: *WindowSink) Sinks {
-        return .{
-            .progress = &progress,
-            .progress_ctx = self,
-            .log = &log,
-            .log_ctx = self,
-        };
-    }
-
-    fn progress(ctx: ?*anyopaque, step: []const u8, pct: f32, sub: ?core.runner.ProgressSub) void {
-        const self: *WindowSink = @ptrCast(@alignCast(ctx orelse return));
-        events.Progress.emit(self.window, .{
-            .step = step,
-            .pct = pct,
-            .sub = if (sub) |s| .{ .label = s.label, .done = s.done, .total = s.total } else null,
-        });
-    }
-
-    fn log(ctx: ?*anyopaque, line: []const u8) void {
-        const self: *WindowSink = @ptrCast(@alignCast(ctx orelse return));
-        events.Log.emit(self.window, .{ .line = line });
     }
 };
 
@@ -1669,7 +1708,7 @@ fn lodFileName(a: std.mem.Allocator, src_path: []const u8, ratio: f32) ![]u8 {
 /// `<out_dir>/<stem>_lod<NN>.glb`: the deterministic final name of one rung.
 fn lodOutName(a: std.mem.Allocator, src_path: []const u8, ratio: f32) ![]u8 {
     const tail = try lodFileName(a, src_path, ratio);
-    return try std.fmt.allocPrint(a, "{s}/{s}", .{ paths.output_dir, tail });
+    return try std.fmt.allocPrint(a, "{s}/{s}", .{ paths.state.output_dir, tail });
 }
 
 /// One finished ladder rung with arena-owned paths (the sync entry point the
@@ -1708,7 +1747,7 @@ fn lodRunSync(
     cancel: ?*const std.atomic.Value(bool),
 ) LodSyncOutcome {
     if (isCancel(cancel)) return .cancelled;
-    std.Io.Dir.cwd().createDirPath(self.io, paths.output_dir) catch |err| {
+    std.Io.Dir.cwd().createDirPath(self.io, paths.state.output_dir) catch |err| {
         const msg = std.fmt.allocPrint(a, "out dir: {s}", .{@errorName(err)}) catch return .out_of_memory;
         return .{ .failed = msg };
     };
@@ -1777,6 +1816,9 @@ const Job = struct {
     arg: ?[]u8 = null,
     /// The LOD ladder for `optimize_lods` (job-owned copy); null otherwise.
     ratios: ?[]f32 = null,
+    /// Update-worker overrides and the caller's wait slot; null for every
+    /// other kind. The slot stays alive until this job signals it.
+    update: ?UpdateJob = null,
     /// Set by `Backend.cancelJob` (main thread), read by the worker at step /
     /// texture / LOD boundaries. Never freed or moved: the job owns it until
     /// `destroy`, so the flag outlives the whole run and there is no
@@ -1809,6 +1851,9 @@ const Job = struct {
         texture: Encoded,
         /// The base64 PNG `texturePreviewDone` carries.
         preview: Preview,
+        /// The canonical JSON reply text of an `updateCheck`/`updateApply`
+        /// run. Transferred to `UpdateWait` before the binding wakes.
+        update: []const u8,
     };
 
     /// Thread entry. `finish` runs before the delivery is queued, so a late
@@ -1821,8 +1866,28 @@ const Job = struct {
             .texture_encode => self.runTextureEncode(),
             .texture_preview => self.runTexturePreview(),
             .export_file => self.runExport(),
+            .update_check, .update_apply => self.runUpdate(),
         }
         self.finish();
+        // Update jobs must not post to the main thread: the binding is
+        // waiting on `UpdateWait` there, so the reply goes straight back and
+        // the gate is released here. No event shape changes.
+        if (self.update) |u| {
+            self.backend.releaseJob(self);
+            u.wait.mutex.lockUncancelable(self.io);
+            if (self.result) |res| switch (res) {
+                .update => |text| {
+                    u.wait.reply = text;
+                    self.result = null; // ownership transferred to the waiter
+                },
+                else => u.wait.setError("update: unexpected result", .{}),
+            } else u.wait.setError("{s}", .{self.err()});
+            u.wait.done = true;
+            u.wait.cond.signal(self.io);
+            u.wait.mutex.unlock(self.io);
+            self.destroy();
+            return;
+        }
         self.backend.deliver(self);
     }
 
@@ -1874,6 +1939,7 @@ const Job = struct {
                 self.gpa.free(t.after_png);
             },
             .preview => |p| self.gpa.free(p.b64),
+            .update => |text| self.gpa.free(text),
         }
         self.result = null;
     }
@@ -1911,7 +1977,7 @@ const Job = struct {
         if (self.cancel_requested.load(.acquire)) return self.fail("Cancelled", .{});
         const base = self.preset orelse return self.fail("no preset", .{});
         const ratios = self.ratios orelse return self.fail("no ratios", .{});
-        std.Io.Dir.cwd().createDirPath(self.io, paths.output_dir) catch |e|
+        std.Io.Dir.cwd().createDirPath(self.io, paths.state.output_dir) catch |e|
             return self.fail("out dir: {s}", .{@errorName(e)});
         self.lod_total = @intCast(ratios.len);
 
@@ -1922,7 +1988,7 @@ const Job = struct {
         const stage = std.fmt.allocPrint(
             self.gpa,
             "{s}/lods_{d}_{d}",
-            .{ paths.output_dir, nanos, stage_seq },
+            .{ paths.state.output_dir, nanos, stage_seq },
         ) catch return self.fail("out of memory", .{});
         defer self.gpa.free(stage);
         std.Io.Dir.cwd().createDirPath(self.io, stage) catch |e|
@@ -2144,6 +2210,22 @@ const Job = struct {
         if (!posted) self.gpa.free(copy);
     }
 
+    /// Runs one updater step on this worker. The direct impls build the
+    /// canonical reply text; only errors thrown before that are formatted
+    /// here, with the same `{"error":..}` shape and wording.
+    fn runUpdate(self: *Job) void {
+        const u = self.update orelse return self.fail("no update spec", .{});
+        const spec = u.spec;
+        const reply: json.Raw = switch (self.kind) {
+            .update_check => self.backend.updateCheckImpl(self.gpa, spec.feed) catch |e|
+                return self.fail("update check: {s}", .{update.errorText(e)}),
+            .update_apply => self.backend.updateApplyImpl(self.gpa, self.target, spec.feed, spec.exe, spec.cache) catch |e|
+                return self.fail("update: {s}", .{@errorName(e)}),
+            else => unreachable,
+        };
+        self.result = .{ .update = reply.text };
+    }
+
     fn fail(self: *Job, comptime fmt: []const u8, args: anytype) void {
         self.result = null;
         // A message that does not fit is truncated, not dropped: the cause
@@ -2172,6 +2254,7 @@ const Job = struct {
         gpa.free(self.path);
         if (self.arg) |extra| gpa.free(extra);
         if (self.ratios) |r| gpa.free(r);
+        if (self.update) |u| u.spec.deinit(gpa);
         if (self.result) |res| switch (res) {
             .optimize => |o| {
                 gpa.free(o.out_path);
@@ -2190,6 +2273,7 @@ const Job = struct {
                 gpa.free(t.after_png);
             },
             .preview => |p| gpa.free(p.b64),
+            .update => |text| gpa.free(text),
         };
         gpa.destroy(self);
     }
@@ -2316,6 +2400,7 @@ fn delivered(ctx: ?*anyopaque) callconv(.c) void {
                 .src = e.src,
                 .dst = e.dst,
             }),
+            .update => unreachable, // update jobs signal their waiter instead
         }
     } else {
         emitFailure(job, window);
@@ -2346,6 +2431,9 @@ fn emitFailure(job: *Job, window: *nanoui.Window) void {
             .ok = false,
             .@"error" = if (job.err_len > 0) job.err() else "export failed",
         }),
+        // Update jobs hand their reply to a waiting binding; they never post
+        // here, so there is no event to emit.
+        .update_check, .update_apply => {},
     }
 }
 
@@ -2603,8 +2691,8 @@ fn writePngFile(
     nanos: u64,
     px: Pixels,
 ) ![]const u8 {
-    std.Io.Dir.cwd().createDirPath(io, paths.output_dir) catch {};
-    const rel = try std.fmt.allocPrint(a, "{s}/tex_{d}_{s}.png", .{ paths.output_dir, nanos, tag });
+    std.Io.Dir.cwd().createDirPath(io, paths.state.output_dir) catch {};
+    const rel = try std.fmt.allocPrint(a, "{s}/tex_{d}_{s}.png", .{ paths.state.output_dir, nanos, tag });
     const png = try core.decode.encodePngRgba(a, px.rgba, px.width, px.height);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = rel, .data = png });
     return std.Io.Dir.cwd().realPathFileAlloc(io, rel, a);
@@ -2727,7 +2815,7 @@ fn copyExport(io: std.Io, a: std.mem.Allocator, src: []const u8, dst: []const u8
 fn discardFileImpl(io: std.Io, a: std.mem.Allocator, path: []const u8) !json.Raw {
     const trimmed = std.mem.trim(u8, path, " \t\r\n");
     if (trimmed.len == 0) return json.errorRaw(a, "empty path", .{});
-    const out_abs = std.Io.Dir.cwd().realPathFileAlloc(io, paths.output_dir, a) catch
+    const out_abs = std.Io.Dir.cwd().realPathFileAlloc(io, paths.state.output_dir, a) catch
         return json.errorRaw(a, "only results in .zig-cache/assetty-app can be discarded", .{});
     const target_abs = std.Io.Dir.cwd().realPathFileAlloc(io, trimmed, a) catch
         return json.raw("{\"ok\":true}");
@@ -2780,10 +2868,12 @@ fn resolvePreset(io: std.Io, a: std.mem.Allocator, spec: []const u8) !core.prese
 
 const SpecError = error{ OutOfMemory, InvalidSpec, NoSteps, UnknownStep, BadParam };
 
-/// Build a preset from the frontend's per-step JSON spec. `spec` is either the
-/// JSON text itself (`{"steps":[...]}`) or a JSON string holding that text
-/// (`"{\"steps\":[...]}"`), whichever form the bridge delivers. `detail`
-/// receives the offending step name for `UnknownStep`/`BadParam`.
+/// Build a preset from the frontend's per-step JSON spec: the canonical
+/// object text `{"steps":[...]}` only. The bridge passes that text as the
+/// binding's string argument, so a JSON-string-wrapped spec is a legacy host
+/// shape and is refused here (core's parser still unwraps it for the CLI's
+/// own callers). `detail` receives the offending step name for
+/// `UnknownStep`/`BadParam`.
 ///
 /// The parse lives in `core.spec_json`; this is a thin error-set alias so the
 /// call sites below keep their `SpecError` type.
@@ -2792,7 +2882,10 @@ fn customPresetFromSpec(
     spec: []const u8,
     detail: *[]const u8,
 ) SpecError!core.preset.Preset {
-    return core.spec_json.parseSpec(a, spec, detail);
+    const text = std.mem.trim(u8, spec, " \t\r\n");
+    if (text.len == 0) return error.NoSteps;
+    if (text[0] == '"') return error.InvalidSpec;
+    return core.spec_json.parseSpec(a, text, detail);
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -3280,25 +3373,47 @@ test "updateApply installs, relaunches the probe and reports restarted" {
     } else return error.Timeout;
 }
 
+test "update jobs deliver the canonical check and apply replies" {
+    core.update_key.useTestKey();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = testBackend();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const feed = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/feed", .{tmp.sub_path[0..]});
+    try std.Io.Dir.cwd().createDirPath(testing.io, feed);
+    try writeFeedManifest(a, feed, update.comparable(config.version));
+    const url = try std.fmt.allocPrint(a, "file://{s}", .{try std.Io.Dir.cwd().realPathFileAlloc(testing.io, feed, a)});
+
+    const checked = try b.updateViaJob(a, .update_check, .{}, .{ .feed = url });
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, checked.text, .{});
+    defer parsed.deinit();
+    const o = parsed.value.object;
+    try testing.expect(!o.get("available").?.bool);
+    try testing.expectEqualStrings(update.comparable(config.version), o.get("version").?.string);
+    for ([_][]const u8{ "current", "version", "asset", "download_url", "notes_url" }) |key| {
+        try testing.expect(o.get(key) != null);
+    }
+
+    const applied = try b.updateViaJob(a, .update_apply, .{}, .{
+        .feed = url,
+        .exe = "/nonexistent/assetty",
+        .cache = "/nonexistent/cache",
+    });
+    var parsed2 = try std.json.parseFromSlice(std.json.Value, a, applied.text, .{});
+    defer parsed2.deinit();
+    const o2 = parsed2.value.object;
+    try testing.expect(!o2.get("installed").?.bool);
+    try testing.expect(!o2.get("restarted").?.bool);
+    try testing.expect(o2.get("version") != null);
+}
+
 /// A manifest naming one archive at `version` with the given sha hex.
 fn writeFeedManifestFor(a: std.mem.Allocator, feed: []const u8, asset: []const u8, version: []const u8, sha_hex: []const u8) !void {
     const text = try std.fmt.allocPrint(a, "{{\"version\":\"{s}\",\"files\":{{\"{s}\":{{\"sha256\":\"{s}\"}}}}}}", .{ version, asset, sha_hex });
     try writeFeedManifestText(a, feed, text);
-}
-
-test "optimize impl runs a preset and reports deltas" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var b = testBackend();
-    const r = try b.optimizeImpl(arena.allocator(), null, "test/fixtures/box.glb", "noop");
-    try testing.expect(std.mem.indexOf(u8, r.text, "\"steps\": [") != null);
-    try testing.expect(std.mem.indexOf(u8, r.text, "\"deltas\":") != null);
-    try testing.expect(std.mem.indexOf(u8, r.text, "\"output\": \".zig-cache/assetty-app/opt_") != null);
-    // Per-step and whole-run timings ride along for the progress/timing UI.
-    try testing.expect(std.mem.indexOf(u8, r.text, "\"secs\": ") != null);
-    try testing.expect(std.mem.indexOf(u8, r.text, "\"total_secs\": ") != null);
-    var parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), r.text, .{});
-    defer parsed.deinit();
 }
 
 test "textures impl on a fixture" {
@@ -3350,6 +3465,23 @@ test "openDialog json shape for pick and cancel" {
     // Escapes go through json.jsonStrOpt.
     const weird = try pathResultRaw(a, "/tmp/a\"b.glb");
     try testing.expectEqualStrings("{\"path\":\"/tmp/a\\\"b.glb\"}", weird.text);
+}
+
+test "openSources handles cancel and a validated model pick" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = testBackend();
+
+    const cancelled = try b.openSources(a, &.{}, .auto, "nothing to open");
+    try testing.expectEqualStrings("{\"path\":null}", cancelled.text);
+
+    const model = try b.openSources(a, &.{"test/fixtures/box.glb"}, .auto, "nothing to open");
+    try testing.expectEqualStrings("{\"path\":\"test/fixtures/box.glb\"}", model.text);
+
+    // The bare-array drop shape is not a canonical host payload any more.
+    const legacy = try b.dropTexturesImpl(a, "[]");
+    try testing.expect(std.mem.indexOf(u8, legacy.text, "\"error\"") != null);
 }
 
 test "saveFileName blanks fall back to the default" {
@@ -3457,11 +3589,10 @@ test "progress payload omits a null sub and carries a set one" {
         .pct = 0.5,
         .sub = .{ .label = "texture", .done = 3, .total = 7 },
     }, .{}, &sub_w);
-    try testing.expect(std.mem.indexOf(
-        u8,
+    try testing.expectEqualStrings(
+        "{\"step\":\"textures\",\"pct\":0.5,\"sub\":{\"label\":\"texture\",\"done\":3,\"total\":7}}",
         sub_w.buffered(),
-        "\"sub\":{\"label\":\"texture\",\"done\":3,\"total\":7}",
-    ) != null);
+    );
 }
 
 /// Seeds `.zig-cache/tmp/<tmp>/in/box.glb` with the fixture bytes.
@@ -3526,9 +3657,9 @@ test "discardFile deletes a result inside out_dir and is idempotent" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    try std.Io.Dir.cwd().createDirPath(testing.io, paths.output_dir);
-    try testing.expectEqualStrings(".zig-cache/assetty-app", paths.output_dir);
-    const rel = try std.fmt.allocPrint(a, "{s}/discard_test_tmp.glb", .{paths.output_dir});
+    try std.Io.Dir.cwd().createDirPath(testing.io, paths.state.output_dir);
+    try testing.expectEqualStrings(".zig-cache/assetty-app", paths.state.output_dir);
+    const rel = try std.fmt.allocPrint(a, "{s}/discard_test_tmp.glb", .{paths.state.output_dir});
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = rel, .data = "opt-bytes" });
     const abs = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, rel, a);
 
@@ -3554,7 +3685,7 @@ test "discardFile refuses paths outside out_dir" {
     // Existing paths only: a path that cannot be resolved is reported as
     // already gone (`{"ok":true}`), which is the idempotent contract. `/etc`
     // used to stand in here and broke on Windows runners without it.
-    for ([_][]const u8{ "test/fixtures/box.glb", "test", paths.output_dir }) |p| {
+    for ([_][]const u8{ "test/fixtures/box.glb", "test", paths.state.output_dir }) |p| {
         const r = try discardFileImpl(testing.io, a, p);
         try testing.expect(std.mem.indexOf(u8, r.text, refused) != null);
     }
@@ -3670,22 +3801,22 @@ test "custom spec maps prune animations flag" {
     try testing.expectEqualStrings("prune", detail);
 }
 
-test "custom spec accepts a json string value" {
+test "custom spec refuses the legacy json-string wrapper" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    // The bridge may hand over `spec` already encoded as a JSON string.
-    const inner = "{\"steps\":[{\"dedup\":{\"meshes\":false}},{\"join\":{}}]}";
+    // The bridge passes object text, never a JSON string value wrapping it.
+    const inner = "{\"steps\":[{\"dedup\":{}},{\"join\":{}}]}";
     var buf: [256]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     try std.json.Stringify.value(inner, .{}, &w);
 
     var detail: []const u8 = "";
-    const p = try customPresetFromSpec(a, w.buffered(), &detail);
+    try testing.expectError(error.InvalidSpec, customPresetFromSpec(a, w.buffered(), &detail));
+    // The canonical form still parses to the same steps.
+    const p = try customPresetFromSpec(a, inner, &detail);
     try testing.expectEqual(@as(usize, 2), p.steps.len);
-    try testing.expect(!p.steps[0].dedup.meshes);
-    try testing.expect(p.steps[0].dedup.accessors);
     try testing.expectEqual(core.preset.StepKind.dedup, std.meta.activeTag(p.steps[0]));
     try testing.expectEqual(core.preset.StepKind.join, std.meta.activeTag(p.steps[1]));
 }
@@ -3876,11 +4007,14 @@ test "custom spec rejects unknown step kinds by name" {
     );
     try testing.expect(std.mem.indexOf(u8, detail, "bperfume") != null);
 
-    var b = testBackend();
-    const r = try b.optimizeCustomImpl(a, null, "test/fixtures/box.glb", "{\"steps\":[{\"bperfume\":{}}]}");
-    try testing.expect(std.mem.indexOf(u8, r.text, "\"error\"") != null);
-    try testing.expect(std.mem.indexOf(u8, r.text, "unknown") != null);
-    try testing.expect(std.mem.indexOf(u8, r.text, "bperfume") != null);
+    // The live binding rejects the same spec through the shared resolver.
+    switch (specPresetOrMessage(a, "{\"steps\":[{\"bperfume\":{}}]}")) {
+        .preset => return error.TestUnexpectedResult,
+        .err => |msg| {
+            try testing.expect(std.mem.indexOf(u8, msg, "unknown") != null);
+            try testing.expect(std.mem.indexOf(u8, msg, "bperfume") != null);
+        },
+    }
 }
 
 test "custom spec rejects empty and malformed specs" {
@@ -3895,9 +4029,10 @@ test "custom spec rejects empty and malformed specs" {
     try testing.expectError(error.InvalidSpec, customPresetFromSpec(a, "not json", &detail));
     try testing.expectError(error.InvalidSpec, customPresetFromSpec(a, "[1,2]", &detail));
 
-    var b = testBackend();
-    const empty = try b.optimizeCustomImpl(a, null, "test/fixtures/box.glb", "{\"steps\":[]}");
-    try testing.expectEqualStrings("{\"error\":\"no steps\"}", empty.text);
+    switch (specPresetOrMessage(a, "{\"steps\":[]}")) {
+        .preset => return error.TestUnexpectedResult,
+        .err => |msg| try testing.expectEqualStrings("no steps", msg),
+    }
 }
 
 test "custom spec rejects bad params by step name" {
@@ -3927,39 +4062,6 @@ test "custom spec rejects bad params by step name" {
         &detail,
     );
     try testing.expectEqual(core.preset.TextureFormat.auto, p.steps[0].textures.format);
-}
-
-test "optimizeCustom runs the full pipeline and writes a parseable glb" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var b = testBackend();
-
-    const r = try b.optimizeCustomImpl(
-        a,
-        null,
-        "test/fixtures/box.glb",
-        "{\"steps\":[{\"quantize\":{}},{\"dedup\":{}}]}",
-    );
-    try testing.expect(std.mem.indexOf(u8, r.text, "\"error\"") == null);
-    try testing.expect(std.mem.indexOf(u8, r.text, "\"preset\": \"custom\"") != null);
-    // Canonical order regardless of the spec's order.
-    const dedup_at = std.mem.indexOf(u8, r.text, "{\"kind\": \"dedup\"") orelse
-        return error.TestUnexpectedResult;
-    const quant_at = std.mem.indexOf(u8, r.text, "{\"kind\": \"quantize\"") orelse
-        return error.TestUnexpectedResult;
-    try testing.expect(dedup_at < quant_at);
-
-    const Report = struct { output: []const u8 };
-    const parsed = try std.json.parseFromSlice(Report, a, r.text, .{ .ignore_unknown_fields = true });
-    defer parsed.deinit();
-
-    var out = core.parse.loadFile(testing.io, a, parsed.value.output) catch |err| {
-        std.debug.print("custom optimize output '{s}' unreadable: {s}\n", .{ parsed.value.output, @errorName(err) });
-        return error.TestUnexpectedResult;
-    };
-    defer out.deinit();
-    try testing.expect(out.asset.meshes.len > 0);
 }
 
 // ---- LOD ladders ------------------------------------------------------------
@@ -4294,7 +4396,7 @@ test "pre-cancelled lod ladder stops with no rung files" {
 
     // Scrub leftovers from other ladder tests so absence proves cleanup.
     for ([_][]const u8{ "box_lod50.glb", "box_lod25.glb" }) |tail| {
-        const p = try std.fmt.allocPrint(a, "{s}/{s}", .{ paths.output_dir, tail });
+        const p = try std.fmt.allocPrint(a, "{s}/{s}", .{ paths.state.output_dir, tail });
         std.Io.Dir.cwd().deleteFile(testing.io, p) catch {};
     }
 
@@ -4302,7 +4404,7 @@ test "pre-cancelled lod ladder stops with no rung files" {
     const outcome = lodRunSync(&b, a, "test/fixtures/box.glb", base, ladder, .{}, &flag);
     try testing.expect(outcome == .cancelled);
     for ([_][]const u8{ "box_lod50.glb", "box_lod25.glb" }) |tail| {
-        const p = try std.fmt.allocPrint(a, "{s}/{s}", .{ paths.output_dir, tail });
+        const p = try std.fmt.allocPrint(a, "{s}/{s}", .{ paths.state.output_dir, tail });
         try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, p, .{}));
     }
 }
@@ -4359,8 +4461,8 @@ test "cancelled lod ladder keeps previous finished files" {
     const base = try customPresetFromSpec(a, "{\"steps\":[{\"prune\":{}}]}", &detail);
     const ladder = try parseLodRatios(a, "[0.5,0.25]");
 
-    const p50 = try std.fmt.allocPrint(a, "{s}/box_lod50.glb", .{paths.output_dir});
-    const p25 = try std.fmt.allocPrint(a, "{s}/box_lod25.glb", .{paths.output_dir});
+    const p50 = try std.fmt.allocPrint(a, "{s}/box_lod50.glb", .{paths.state.output_dir});
+    const p25 = try std.fmt.allocPrint(a, "{s}/box_lod25.glb", .{paths.state.output_dir});
     // Rung 0 must be fresh (this run creates it); rung 1 simulates a previous
     // finished result that the cancellation must not delete.
     std.Io.Dir.cwd().deleteFile(testing.io, p50) catch {};
@@ -4435,7 +4537,7 @@ fn readLodFinal(a: std.mem.Allocator, src_path: []const u8, ratio: f32) ![]const
 
 /// True while any run-owned `lods_*` staging dir exists under the output dir.
 fn stagingLeftover() bool {
-    var d = std.Io.Dir.cwd().openDir(testing.io, paths.output_dir, .{ .iterate = true }) catch return false;
+    var d = std.Io.Dir.cwd().openDir(testing.io, paths.state.output_dir, .{ .iterate = true }) catch return false;
     defer d.close(testing.io);
     var it = d.iterate();
     while (it.next(testing.io) catch null) |e| {
@@ -4447,12 +4549,12 @@ fn stagingLeftover() bool {
 /// True once the background ladder under test has written its first staged
 /// rung file (i.e. the cancel below lands strictly after a rung write).
 fn stagedFilePresent() bool {
-    var d = std.Io.Dir.cwd().openDir(testing.io, paths.output_dir, .{ .iterate = true }) catch return false;
+    var d = std.Io.Dir.cwd().openDir(testing.io, paths.state.output_dir, .{ .iterate = true }) catch return false;
     defer d.close(testing.io);
     var it = d.iterate();
     while (it.next(testing.io) catch null) |e| {
         if (e.kind != .directory or !std.mem.startsWith(u8, e.name, "lods_")) continue;
-        const sub = std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ paths.output_dir, e.name }) catch return false;
+        const sub = std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ paths.state.output_dir, e.name }) catch return false;
         defer testing.allocator.free(sub);
         var sd = std.Io.Dir.cwd().openDir(testing.io, sub, .{ .iterate = true }) catch continue;
         defer sd.close(testing.io);
@@ -4495,9 +4597,9 @@ test "background lods cancel before start touches nothing" {
     const a = arena.allocator();
     var scratch = testing.tmpDir(.{});
     defer scratch.cleanup();
-    const previous_dir = paths.output_dir;
-    paths.output_dir = try scratch.dir.realPathFileAlloc(testing.io, ".", a);
-    defer paths.output_dir = previous_dir;
+    const previous_dir = paths.state.output_dir;
+    paths.state.output_dir = try scratch.dir.realPathFileAlloc(testing.io, ".", a);
+    defer paths.state.output_dir = previous_dir;
     var b = testBackend();
     var cap = DoneCapture{};
     b.on_job_done = &DoneCapture.cb;
@@ -4539,9 +4641,9 @@ test "background lods success uses unique paths and preserves previous results" 
     const a = arena.allocator();
     var scratch = testing.tmpDir(.{});
     defer scratch.cleanup();
-    const previous_dir = paths.output_dir;
-    paths.output_dir = try scratch.dir.realPathFileAlloc(testing.io, ".", a);
-    defer paths.output_dir = previous_dir;
+    const previous_dir = paths.state.output_dir;
+    paths.state.output_dir = try scratch.dir.realPathFileAlloc(testing.io, ".", a);
+    defer paths.state.output_dir = previous_dir;
     var b = testBackend();
     var cap = DoneCapture{};
     b.on_job_done = &DoneCapture.cb;
@@ -4588,9 +4690,9 @@ test "background lods cancel after first rung keeps previous bytes" {
     const a = arena.allocator();
     var scratch = testing.tmpDir(.{});
     defer scratch.cleanup();
-    const previous_dir = paths.output_dir;
-    paths.output_dir = try scratch.dir.realPathFileAlloc(testing.io, ".", a);
-    defer paths.output_dir = previous_dir;
+    const previous_dir = paths.state.output_dir;
+    paths.state.output_dir = try scratch.dir.realPathFileAlloc(testing.io, ".", a);
+    defer paths.state.output_dir = previous_dir;
     var b = testBackend();
     var cap = AtomicCapture{};
     b.on_job_done = &AtomicCapture.cb;
@@ -4775,6 +4877,7 @@ const Collector = struct {
                 self.mips = t.generate_mips;
             },
             .preview, .exported => {},
+            .update => unreachable,
         };
         self.mutex.unlock();
         job.backend.releaseJob(job);
@@ -5152,7 +5255,7 @@ test "texture session and export" {
     var b = testBackend();
 
     const tiny_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
-    const payload = try std.fmt.allocPrint(a, "[{{\"name\":\"test.png\",\"b64\":\"{s}\"}}]", .{tiny_png});
+    const payload = try std.fmt.allocPrint(a, "{{\"files\":[{{\"name\":\"test.png\",\"b64\":\"{s}\"}}]}}", .{tiny_png});
 
     const res = try b.dropTexturesImpl(a, payload);
     try testing.expect(std.mem.indexOf(u8, res.text, "\"path\":") != null);

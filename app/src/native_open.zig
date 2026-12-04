@@ -10,10 +10,13 @@
 //!   2. when the webview is ready (polled): `take(allocator)`
 //!   3. `defer native_open.deinit()` next to `app.destroy()`
 //!
-//! Only `.glb`/`.gltf` are queued. Pre-webview events are kept (up to
-//! `max_pending`), so cold-start opens are never lost. Main thread only.
+//! All state lives in `paths.state` (the single owner); this module only
+//! validates paths and drives that state. Only `.glb`/`.gltf` and image
+//! sources are queued. Pre-webview events are kept (up to `max_pending`),
+//! so cold-start opens are never lost. Main thread only.
 const std = @import("std");
 const nanoui = @import("nanoui");
+const paths = @import("paths.zig");
 
 /// Open paths kept before the webview drains them; the earliest win, the
 /// rest drop instead of growing without bound.
@@ -22,10 +25,6 @@ pub const max_pending: usize = 16;
 /// Extensions the viewer opens (matched case-insensitively). A `.gltf` is
 /// resolved against its own directory by the backend before preview.
 pub const supported_exts = [_][]const u8{ ".glb", ".gltf", ".png", ".jpg", ".jpeg", ".webp", ".ktx2" };
-
-var queue: std.ArrayList([]u8) = .empty;
-var queue_gpa: ?std.mem.Allocator = null;
-var installed = false;
 
 /// Non-empty, NUL-free, `.glb`/`.gltf` in any case. Pure and portable.
 pub fn isSupportedPath(path: []const u8) bool {
@@ -39,75 +38,69 @@ pub fn isSupportedPath(path: []const u8) bool {
 
 /// Paths currently waiting for `take`.
 pub fn pendingCount() usize {
-    return queue.items.len;
+    return paths.state.pending_sources.items.len;
 }
 
 /// Registers `onOpenFiles`. Call once, after `App.create`, before `App.run`.
 /// Idempotent. The first allocator seen — here or in `enqueue` (argv runs
 /// before the macOS cwd anchor) — owns every queued copy.
 pub fn install(app: *nanoui.App) void {
-    if (installed) return;
-    installed = true;
-    if (queue_gpa == null) queue_gpa = app.gpa;
+    if (paths.state.installed) return;
+    paths.state.installed = true;
+    if (paths.state.sources_gpa == null) paths.state.sources_gpa = app.gpa;
     app.onOpenFiles(@ptrCast(app), &handleOpenFiles);
 }
 
 /// Frees pending strings and the queue buffer; resets for reuse.
 pub fn deinit() void {
-    if (queue_gpa) |g| {
-        for (queue.items) |p| g.free(p);
-        queue.deinit(g);
-    }
-    queue = .empty;
-    queue_gpa = null;
-    installed = false;
+    paths.reset();
 }
 
 /// Drains the queue: each entry owned by `a` (free entries, then the slice).
 /// On OOM mid-copy the moved entries belong to the result and the queue
 /// keeps the rest.
 pub fn take(a: std.mem.Allocator) ![][]u8 {
-    const out = try a.alloc([]u8, queue.items.len);
+    const out = try a.alloc([]u8, paths.state.pending_sources.items.len);
     errdefer a.free(out);
     var moved: usize = 0;
     errdefer {
         for (out[0..moved]) |p| a.free(p);
     }
-    const gpa = queue_gpa;
-    for (queue.items, 0..) |p, i| {
+    const gpa = paths.state.sources_gpa;
+    for (paths.state.pending_sources.items, 0..) |p, i| {
         out[i] = try a.dupe(u8, p);
         moved = i + 1;
     }
     if (gpa) |g| {
-        for (queue.items) |p| g.free(p);
+        for (paths.state.pending_sources.items) |p| g.free(p);
     }
-    queue.clearRetainingCapacity();
+    paths.state.pending_sources.clearRetainingCapacity();
     return out;
 }
 
 /// Queues one path (argv, before `install`): validated, copied at once. The
 /// first allocator seen owns every queued copy. Over `max_pending` the newest
-/// paths drop silently; non-`.glb` is ignored, never an error.
+/// paths drop silently; unsupported paths are ignored, never an error.
 pub fn enqueue(a: std.mem.Allocator, path: []const u8) !void {
     if (!isSupportedPath(path)) return;
-    if (queue.items.len >= max_pending) return;
-    if (queue_gpa == null) queue_gpa = a;
-    const gpa = queue_gpa.?;
+    if (paths.state.pending_sources.items.len >= max_pending) return;
+    if (paths.state.sources_gpa == null) paths.state.sources_gpa = a;
+    const gpa = paths.state.sources_gpa.?;
     const copy = try gpa.dupe(u8, path);
     errdefer gpa.free(copy);
-    try queue.append(gpa, copy);
+    try paths.state.pending_sources.append(gpa, copy);
 }
 
-fn handleOpenFiles(_: *anyopaque, paths: []const []const u8) void {
-    for (paths) |p| pushValidated(p);
+fn handleOpenFiles(_: *anyopaque, paths_list: []const []const u8) void {
+    for (paths_list) |p| pushValidated(p);
 }
 
 fn pushValidated(path: []const u8) void {
-    const gpa = queue_gpa orelse return;
+    const gpa = paths.state.sources_gpa orelse return;
     enqueue(gpa, path) catch {};
 }
 
-test "isSupportedPath only accepts .glb and .gltf" {
+test "isSupportedPath only accepts model and image sources" {
     const t = std.testing;
     try t.expect(isSupportedPath("model.glb"));
     try t.expect(isSupportedPath("/tmp/Hello.GLB"));
@@ -115,6 +108,7 @@ test "isSupportedPath only accepts .glb and .gltf" {
     try t.expect(isSupportedPath(".glb"));
     try t.expect(isSupportedPath("model.gltf"));
     try t.expect(isSupportedPath("/tmp/Scene.GLTF"));
+    try t.expect(isSupportedPath("tex.png"));
     try t.expect(!isSupportedPath("model.glb.bak"));
     try t.expect(!isSupportedPath("modelglb"));
     try t.expect(!isSupportedPath(""));
@@ -126,7 +120,7 @@ test "isSupportedPath only accepts .glb and .gltf" {
 
 test "queue is bounded, keeps earliest, take transfers ownership" {
     const t = std.testing;
-    queue_gpa = t.allocator;
+    paths.state.sources_gpa = t.allocator;
     defer deinit();
 
     pushValidated("b.gltf"); // accepted since .gltf became a source format
