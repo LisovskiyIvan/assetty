@@ -22,6 +22,8 @@ import {
   normalizeOptimize,
   normalizeOptimizeDone,
   normalizePreviewDone,
+  normalizeUpdateApplyDone,
+  normalizeUpdateCheckDone,
   parseMaybeJson,
   subscribeBridge,
   watchProgress,
@@ -40,6 +42,8 @@ import type {
   ProgressEvent,
   TextureEncodeDoneEvent,
   TexturePreviewDoneEvent,
+  UpdateApplyDoneEvent,
+  UpdateCheckDoneEvent,
 } from "./types";
 import type {
   AppInfo,
@@ -79,6 +83,41 @@ export class Bridge {
     // The host reports failures as `{"error":"..."}` payloads instead of
     // rejecting; surface them so callers can react (fallback, toast, retry).
     return rawCall(this.native, method, args);
+  }
+
+  /**
+   * Invokes an update binding and resolves with the same canonical payload the
+   * synchronous host used to return. On a started-ack host the subscription is
+   * opened BEFORE the call so a fast worker cannot fire the done event between
+   * the reply and the listener; a legacy host's direct reply resolves at once.
+   */
+  private async awaitUpdate<T>(
+    event: string,
+    method: string,
+    normalize: (raw: unknown) => { ok: true; result: T } | { ok: false; error: string },
+    assert: (value: unknown) => T,
+    timeoutMs: number,
+  ): Promise<T> {
+    type Outcome = { ok: true; result: T } | { ok: false; error: string };
+    let settle!: (outcome: Outcome) => void;
+    const finished = new Promise<Outcome>((resolve) => {
+      settle = resolve;
+    });
+    const off = this.on(event, (payload) => settle(normalize(payload)));
+    const timer = setTimeout(() => settle({ ok: false, error: `${method} timed out` }), timeoutMs);
+    try {
+      const res = parseMaybeJson(await this.raw(method, []));
+      if (isStartedAck(res)) {
+        const outcome = await finished;
+        if (!outcome.ok) throw new Error(outcome.error);
+        return assert(outcome.result);
+      }
+      // Older host: the canonical payload came back with the call itself.
+      return assert(res);
+    } finally {
+      clearTimeout(timer);
+      off();
+    }
   }
 
   /**
@@ -400,27 +439,41 @@ export class Bridge {
 
   /**
    * Compares this build to the release feed: `{ available, current, version,
-   * asset, download_url, notes_url }`. Rejects with the host's error text
-   * when the feed is unreachable (or "demo mode" without a host).
+   * asset, download_url, notes_url }`. New hosts answer `{ started: true }`
+   * and send the comparison as `updateCheckDone`; the Promise keeps the old
+   * shape so callers (and their busy state) need no changes. Rejects with the
+   * host's error text when the feed is unreachable.
    */
   async updateCheck(): Promise<UpdateCheck> {
     if (!this.live) return this.demo.updateCheck();
     if (!this.native?.methods.includes("updateCheck"))
       throw new Error("backend has no updateCheck()");
-    return assertUpdateCheck(asRecord(parseMaybeJson(await this.raw("updateCheck", []))));
+    return this.awaitUpdate(
+      "updateCheckDone",
+      "updateCheck",
+      normalizeUpdateCheckDone,
+      assertUpdateCheck,
+      120_000,
+    );
   }
 
   /**
    * Downloads, verifies and installs the newer release, then relaunches:
    * `{ installed, version, restarted }`. Rejects with the host's error text
-   * on failure. The app quits itself on success — callers show "Restarting…"
-   * and do nothing else.
+   * on failure. The app quits itself after emitting `updateApplyDone`; callers
+   * show "Restarting…" and do nothing else.
    */
   async updateApply(): Promise<UpdateApply> {
     if (!this.live) return this.demo.updateApply();
     if (!this.native?.methods.includes("updateApply"))
       throw new Error("backend has no updateApply()");
-    return assertUpdateApply(asRecord(parseMaybeJson(await this.raw("updateApply", []))));
+    return this.awaitUpdate(
+      "updateApplyDone",
+      "updateApply",
+      normalizeUpdateApplyDone,
+      assertUpdateApply,
+      300_000,
+    );
   }
 
   /** Native file picker. Resolves `{ path }` on pick, `{ path: null }` on cancel. */
@@ -596,6 +649,16 @@ export class Bridge {
   /** One decoded image for the texture preview pane. */
   onTexturePreviewDone(cb: (event: TexturePreviewDoneEvent) => void): () => void {
     return this.on("texturePreviewDone", (payload) => cb(normalizePreviewDone(payload)));
+  }
+
+  /** Final result of a background `updateCheck()` run. */
+  onUpdateCheckDone(cb: (event: UpdateCheckDoneEvent) => void): () => void {
+    return this.on("updateCheckDone", (payload) => cb(normalizeUpdateCheckDone(payload)));
+  }
+
+  /** Final result of a background `updateApply()` run. */
+  onUpdateApplyDone(cb: (event: UpdateApplyDoneEvent) => void): () => void {
+    return this.on("updateApplyDone", (payload) => cb(normalizeUpdateApplyDone(payload)));
   }
 
   /** Subscribe to a backend event ("progress" | "log"). Returns an unsubscribe fn. */

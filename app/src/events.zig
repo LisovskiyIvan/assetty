@@ -535,6 +535,107 @@ pub const ExportDoneWire = struct {
     }
 };
 
+/// A background `updateCheck` finished. The success payload is the canonical
+/// reply plus `ok:true`; the failure payload is `{"ok":false,"error":".."}`.
+/// Wire keys (other than `ok`) are byte-identical to the reply the synchronous
+/// binding used to return.
+pub const UpdateCheckDonePayload = struct {
+    ok: bool = true,
+    available: bool = false,
+    current: []const u8 = "",
+    version: []const u8 = "",
+    asset: []const u8 = "",
+    download_url: []const u8 = "",
+    notes_url: []const u8 = "",
+    @"error": ?[]const u8 = null,
+
+    pub fn jsonStringify(self: UpdateCheckDonePayload, jws: anytype) !void {
+        try writeUpdateCheckDone(jws.writer, self);
+    }
+};
+pub const UpdateCheckDone = Ev("updateCheckDone", UpdateCheckDonePayload);
+
+fn writeUpdateCheckDone(writer: anytype, p: UpdateCheckDonePayload) !void {
+    const w: *std.Io.Writer = @constCast(writer);
+    if (!p.ok) {
+        try w.writeAll("{\"ok\":false,\"error\":");
+        try json.jsonStr(w, p.@"error" orelse "update check failed");
+        try w.writeByte('}');
+        return;
+    }
+    try w.print("{{\"ok\":true,\"available\":{s},\"current\":", .{if (p.available) "true" else "false"});
+    try json.jsonStr(w, p.current);
+    try w.writeAll(",\"version\":");
+    try json.jsonStr(w, p.version);
+    try w.writeAll(",\"asset\":");
+    try json.jsonStr(w, p.asset);
+    try w.writeAll(",\"download_url\":");
+    try json.jsonStr(w, p.download_url);
+    try w.writeAll(",\"notes_url\":");
+    try json.jsonStr(w, p.notes_url);
+    try w.writeByte('}');
+}
+
+pub const UpdateCheckDoneWire = struct {
+    pub fn toJson(a: std.mem.Allocator, p: UpdateCheckDonePayload) ![]u8 {
+        var aw: std.Io.Writer.Allocating = .init(a);
+        errdefer aw.deinit();
+        try writeUpdateCheckDone(&aw.writer, p);
+        return try aw.toOwnedSlice();
+    }
+
+    /// Accepts both the emitted event and the canonical reply text (which has
+    /// no `ok` key): the `error` key decides failure.
+    pub fn fromJson(a: std.mem.Allocator, text: []const u8) !UpdateCheckDonePayload {
+        var p = try std.json.parseFromSliceLeaky(UpdateCheckDonePayload, a, text, .{ .ignore_unknown_fields = true });
+        if (p.@"error" != null) p.ok = false;
+        return p;
+    }
+};
+
+/// A background `updateApply` finished. Success is the canonical reply plus
+/// `ok:true`; failure is `{"ok":false,"error":".."}`.
+pub const UpdateApplyDonePayload = struct {
+    ok: bool = true,
+    installed: bool = false,
+    version: []const u8 = "",
+    restarted: bool = false,
+    @"error": ?[]const u8 = null,
+
+    pub fn jsonStringify(self: UpdateApplyDonePayload, jws: anytype) !void {
+        try writeUpdateApplyDone(jws.writer, self);
+    }
+};
+pub const UpdateApplyDone = Ev("updateApplyDone", UpdateApplyDonePayload);
+
+fn writeUpdateApplyDone(writer: anytype, p: UpdateApplyDonePayload) !void {
+    const w: *std.Io.Writer = @constCast(writer);
+    if (!p.ok) {
+        try w.writeAll("{\"ok\":false,\"error\":");
+        try json.jsonStr(w, p.@"error" orelse "update failed");
+        try w.writeByte('}');
+        return;
+    }
+    try w.print("{{\"ok\":true,\"installed\":{s},\"version\":", .{if (p.installed) "true" else "false"});
+    try json.jsonStr(w, p.version);
+    try w.print(",\"restarted\":{s}}}", .{if (p.restarted) "true" else "false"});
+}
+
+pub const UpdateApplyDoneWire = struct {
+    pub fn toJson(a: std.mem.Allocator, p: UpdateApplyDonePayload) ![]u8 {
+        var aw: std.Io.Writer.Allocating = .init(a);
+        errdefer aw.deinit();
+        try writeUpdateApplyDone(&aw.writer, p);
+        return try aw.toOwnedSlice();
+    }
+
+    pub fn fromJson(a: std.mem.Allocator, text: []const u8) !UpdateApplyDonePayload {
+        var p = try std.json.parseFromSliceLeaky(UpdateApplyDonePayload, a, text, .{ .ignore_unknown_fields = true });
+        if (p.@"error" != null) p.ok = false;
+        return p;
+    }
+};
+
 test "wire helpers round-trip the canonical event payloads" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
@@ -607,4 +708,43 @@ test "wire helpers round-trip the canonical event payloads" {
     try t.expectEqualStrings("{\"ok\":false,\"index\":3,\"error\":\"boom\"}", try TextureEncodeDoneWire.toJson(a, .{ .ok = false, .index = 3, .@"error" = "boom" }));
     try t.expectEqualStrings("{\"ok\":false,\"index\":3,\"error\":\"boom\"}", try TexturePreviewDoneWire.toJson(a, .{ .ok = false, .index = 3, .@"error" = "boom" }));
     try t.expectEqualStrings("{\"ok\":false,\"error\":\"boom\"}", try ExportDoneWire.toJson(a, .{ .ok = false, .@"error" = "boom" }));
+
+    const check = UpdateCheckDonePayload{
+        .ok = true,
+        .available = true,
+        .current = "0.1.0",
+        .version = "9.9.9",
+        .asset = "assetty-linux-x64.tar.gz",
+        .download_url = "https://example/a.tar.gz",
+        .notes_url = "https://example/releases/tag/v9.9.9",
+    };
+    const check_json = try UpdateCheckDoneWire.toJson(a, check);
+    try t.expectEqualStrings("{\"ok\":true,\"available\":true,\"current\":\"0.1.0\",\"version\":\"9.9.9\",\"asset\":\"assetty-linux-x64.tar.gz\",\"download_url\":\"https://example/a.tar.gz\",\"notes_url\":\"https://example/releases/tag/v9.9.9\"}", check_json);
+    const check_back = try UpdateCheckDoneWire.fromJson(a, check_json);
+    try t.expect(check_back.ok);
+    try t.expect(check_back.available);
+    try t.expectEqualStrings("9.9.9", check_back.version);
+    // The canonical reply (no `ok`) round-trips into the same payload.
+    const check_canonical = try UpdateCheckDoneWire.fromJson(a, "{\"available\":false,\"current\":\"0.1.0\",\"version\":\"0.1.0\",\"asset\":\"a\",\"download_url\":\"b\",\"notes_url\":\"c\"}");
+    try t.expect(check_canonical.ok);
+    try t.expect(!check_canonical.available);
+    try t.expectEqualStrings("{\"ok\":false,\"error\":\"boom\"}", try UpdateCheckDoneWire.toJson(a, .{ .ok = false, .@"error" = "boom" }));
+    const check_failed = try UpdateCheckDoneWire.fromJson(a, "{\"error\":\"boom\"}");
+    try t.expect(!check_failed.ok);
+    try t.expectEqualStrings("boom", check_failed.@"error".?);
+
+    const apply = UpdateApplyDonePayload{ .ok = true, .installed = true, .version = "9.9.9", .restarted = true };
+    const apply_json = try UpdateApplyDoneWire.toJson(a, apply);
+    try t.expectEqualStrings("{\"ok\":true,\"installed\":true,\"version\":\"9.9.9\",\"restarted\":true}", apply_json);
+    const apply_back = try UpdateApplyDoneWire.fromJson(a, apply_json);
+    try t.expect(apply_back.ok);
+    try t.expect(apply_back.installed);
+    try t.expect(apply_back.restarted);
+    const apply_canonical = try UpdateApplyDoneWire.fromJson(a, "{\"installed\":false,\"version\":\"0.1.0\",\"restarted\":false}");
+    try t.expect(apply_canonical.ok);
+    try t.expect(!apply_canonical.installed);
+    try t.expectEqualStrings("{\"ok\":false,\"error\":\"boom\"}", try UpdateApplyDoneWire.toJson(a, .{ .ok = false, .@"error" = "boom" }));
+    const apply_failed = try UpdateApplyDoneWire.fromJson(a, "{\"error\":\"boom\"}");
+    try t.expect(!apply_failed.ok);
+    try t.expectEqualStrings("boom", apply_failed.@"error".?);
 }
