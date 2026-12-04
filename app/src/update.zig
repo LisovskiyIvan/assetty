@@ -33,8 +33,9 @@
 //! thread-driven with no synchronous "check now" result a button can await.
 //! This module reuses its pure contract (`newer`, `parseManifest`, the
 //! manifest shape, the curl/tar tools) with synchronous calls the bindings
-//! return directly. UI blocks during download (a user-initiated button, like
-//! `openDialog` blocks); a background job with progress is future work.
+//! invoke on a worker thread. The bindings answer `{ started: true }` at once
+//! and emit `updateCheckDone` / `updateApplyDone` with the canonical reply;
+//! the native main thread never waits on the network or the installer.
 const std = @import("std");
 const builtin = @import("builtin");
 const nanoui = @import("nanoui");

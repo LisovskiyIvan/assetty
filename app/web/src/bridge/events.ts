@@ -8,6 +8,8 @@ import type {
   Stats,
   TextureImageReport,
   TexturesResult,
+  UpdateApply,
+  UpdateCheck,
 } from "../types";
 import type {
   ExportDoneEvent,
@@ -16,6 +18,8 @@ import type {
   ProgressEvent,
   TextureEncodeDoneEvent,
   TexturePreviewDoneEvent,
+  UpdateApplyDoneEvent,
+  UpdateCheckDoneEvent,
 } from "./types";
 // From the pure leaf, not guards.ts: this module stays free of the app graph
 // (notify/i18n/ui touch `window`) so the normalizers remain unit-testable
@@ -229,6 +233,41 @@ export function normalizePreviewDone(raw: unknown): TexturePreviewDoneEvent {
       height: asNumber(payload.height),
     },
   };
+}
+
+/**
+ * `updateCheckDone` / `updateApplyDone`: accept both the flat event wire
+ * (`{ ok: true, available, ... }`) and a `{ ok: true, result }` wrapper, plus
+ * the legacy direct reply shape without `ok`. The canonical keys are kept
+ * verbatim in `result`; `guards.ts` still validates them at the call site.
+ */
+export function normalizeUpdateCheckDone(raw: unknown): UpdateCheckDoneEvent {
+  const r = asRecord(raw);
+  const ok = r.ok === undefined ? r.error == null : Boolean(r.ok);
+  if (!ok) return { ok: false, error: String(r.error ?? "update check failed") };
+  const payload = isRecord(r.result) ? r.result : r;
+  const result: UpdateCheck = {
+    available: Boolean(payload.available),
+    current: String(payload.current ?? ""),
+    version: String(payload.version ?? ""),
+    asset: String(payload.asset ?? ""),
+    download_url: String(payload.download_url ?? ""),
+    notes_url: String(payload.notes_url ?? ""),
+  };
+  return { ok: true, result };
+}
+
+export function normalizeUpdateApplyDone(raw: unknown): UpdateApplyDoneEvent {
+  const r = asRecord(raw);
+  const ok = r.ok === undefined ? r.error == null : Boolean(r.ok);
+  if (!ok) return { ok: false, error: String(r.error ?? "update failed") };
+  const payload = isRecord(r.result) ? r.result : r;
+  const result: UpdateApply = {
+    installed: Boolean(payload.installed),
+    version: String(payload.version ?? ""),
+    restarted: Boolean(payload.restarted),
+  };
+  return { ok: true, result };
 }
 
 /**

@@ -35,10 +35,11 @@
  *   settingsLoad()          -> raw JSON text of assetty.settings.json (cwd) or "{}"
  *   settingsSave(text)      -> {"ok":true} | {"error":"..."} (validated, atomic)
  *   appInfo()               -> { version, repo, platform, arch, asset }
- *   updateCheck()           -> { available, current, version, asset, download_url, notes_url }
- *                              | {"error":"..."} when the feed is unreachable
- *   updateApply()           -> { installed, version, restarted }
- *                              | {"error":"..."} on failure (app relaunches itself on success)
+ *   updateCheck()           -> { started: true } — the comparison arrives as
+ *                              "updateCheckDone" (older hosts: comparison directly)
+ *   updateApply()           -> { started: true } — the install arrives as
+ *                              "updateApplyDone", then the app relaunches itself
+ *                              (older hosts: result directly)
  *
  * A job that is already running answers `{ "error": "busy" }`.
  *
@@ -50,7 +51,11 @@
  *         "texturePreviewDone" { ok: true, index, b64, width, height } | { ok: false, index, error },
  *         "textureEncodeDone" { ok: true, index, ktx2_size, psnr, vram_after, before_png, after_png,
  *                               width, height, mip_levels, format, settings }
- *                            | { ok: false, index, error }
+ *                            | { ok: false, index, error },
+ *         "updateCheckDone" { ok: true, available, current, version, asset,
+ *                             download_url, notes_url } | { ok: false, error },
+ *         "updateApplyDone" { ok: true, installed, version, restarted }
+ *                            | { ok: false, error }
  */
 export { Bridge, b64ToBytes, bridge } from "./bridge/calls";
 export { normalizeEncodeResult } from "./bridge/events";
@@ -69,4 +74,6 @@ export type {
   ProgressEvent,
   TextureEncodeDoneEvent,
   TexturePreviewDoneEvent,
+  UpdateApplyDoneEvent,
+  UpdateCheckDoneEvent,
 } from "./bridge/types";

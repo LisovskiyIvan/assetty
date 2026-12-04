@@ -17,6 +17,8 @@ import {
   normalizeOptimize,
   normalizeOptimizeDone,
   normalizePreviewDone,
+  normalizeUpdateApplyDone,
+  normalizeUpdateCheckDone,
   parseMaybeJson,
   subscribeBridge,
   watchProgress,
@@ -254,6 +256,86 @@ describe("done-event normalizers", () => {
       result: { index: 1, b64: "BB==", width: 0, height: 8 },
     });
   });
+
+  test("normalizeUpdateCheckDone: flat event, wrapper and legacy reply", () => {
+    const flat = normalizeUpdateCheckDone({
+      ok: true,
+      available: true,
+      current: "0.1.0",
+      version: "9.9.9",
+      asset: "assetty-linux-x64.tar.gz",
+      download_url: "https://example/a.tar.gz",
+      notes_url: "https://example/tag/v9.9.9",
+    });
+    expect(flat).toEqual({
+      ok: true,
+      result: {
+        available: true,
+        current: "0.1.0",
+        version: "9.9.9",
+        asset: "assetty-linux-x64.tar.gz",
+        download_url: "https://example/a.tar.gz",
+        notes_url: "https://example/tag/v9.9.9",
+      },
+    });
+    const wrapped = normalizeUpdateCheckDone({
+      ok: true,
+      result: { available: false, version: "0.1.0" },
+    });
+    expect(wrapped.ok).toBe(true);
+    if (wrapped.ok) expect(wrapped.result.available).toBe(false);
+    // The old synchronous reply has no `ok`; it still normalizes as success.
+    const legacy = normalizeUpdateCheckDone({
+      available: false,
+      current: "0.1.0",
+      version: "0.1.0",
+      asset: "a",
+      download_url: "b",
+      notes_url: "c",
+    });
+    expect(legacy.ok).toBe(true);
+    if (legacy.ok) expect(legacy.result.version).toBe("0.1.0");
+    expect(normalizeUpdateCheckDone({ ok: false, error: "feed down" })).toEqual({
+      ok: false,
+      error: "feed down",
+    });
+    expect(normalizeUpdateCheckDone({ error: "feed down" })).toEqual({
+      ok: false,
+      error: "feed down",
+    });
+  });
+
+  test("normalizeUpdateApplyDone: flat event, wrapper and legacy reply", () => {
+    const flat = normalizeUpdateApplyDone({
+      ok: true,
+      installed: true,
+      version: "9.9.9",
+      restarted: true,
+    });
+    expect(flat).toEqual({
+      ok: true,
+      result: { installed: true, version: "9.9.9", restarted: true },
+    });
+    const wrapped = normalizeUpdateApplyDone({
+      ok: true,
+      result: { installed: false, version: "0.1.0", restarted: false },
+    });
+    expect(wrapped).toEqual({
+      ok: true,
+      result: { installed: false, version: "0.1.0", restarted: false },
+    });
+    const legacy = normalizeUpdateApplyDone({
+      installed: true,
+      version: "9.9.9",
+      restarted: false,
+    });
+    expect(legacy.ok).toBe(true);
+    if (legacy.ok) expect(legacy.result.restarted).toBe(false);
+    expect(normalizeUpdateApplyDone({ ok: false, error: "install failed" })).toEqual({
+      ok: false,
+      error: "install failed",
+    });
+  });
 });
 
 describe("normalizeEncodeResult", () => {
@@ -366,6 +448,67 @@ describe("subscribeBridge single DOM bus", () => {
       off2();
       nativeEmit.fn?.({ ok: true });
       expect(seen.length).toBe(4);
+    } finally {
+      g.window = previous;
+    }
+  });
+
+  test("update done events subscribe once and normalize into the DOM stream", () => {
+    type Handler = (event: Event) => void;
+    const listeners = new Map<string, Set<Handler>>();
+    const fakeWindow = {
+      addEventListener(name: string, cb: Handler) {
+        const set = listeners.get(name) ?? new Set<Handler>();
+        set.add(cb);
+        listeners.set(name, set);
+      },
+      removeEventListener(name: string, cb: Handler) {
+        listeners.get(name)?.delete(cb);
+      },
+      dispatchEvent(event: Event) {
+        for (const cb of Array.from(listeners.get(event.type) ?? [])) cb(event);
+        return true;
+      },
+    };
+    const g = globalThis as unknown as { window?: unknown };
+    const previous = g.window;
+    g.window = fakeWindow;
+    try {
+      const emitters = new Map<string, (payload: unknown) => void>();
+      let nativeSubs = 0;
+      const native = {
+        source: "test",
+        methods: [] as string[],
+        call: async () => undefined,
+        on: (event: string, cb: (payload: unknown) => void) => {
+          nativeSubs++;
+          emitters.set(event, cb);
+          return () => {};
+        },
+      };
+      const checks: Array<ReturnType<typeof normalizeUpdateCheckDone>> = [];
+      const applies: Array<ReturnType<typeof normalizeUpdateApplyDone>> = [];
+      const offCheck = subscribeBridge(native, "updateCheckDone", (p) =>
+        checks.push(normalizeUpdateCheckDone(p)),
+      );
+      const offApply = subscribeBridge(native, "updateApplyDone", (p) =>
+        applies.push(normalizeUpdateApplyDone(p)),
+      );
+      expect(nativeSubs).toBe(2);
+      emitters.get("updateCheckDone")?.({ ok: true, available: true, version: "9.9.9" });
+      emitters.get("updateApplyDone")?.({ ok: false, error: "boom" });
+      expect(checks.length).toBe(1);
+      expect(checks[0].ok).toBe(true);
+      expect(applies).toEqual([{ ok: false, error: "boom" }]);
+      // A legacy DOM dispatch reaches the same handlers.
+      fakeWindow.dispatchEvent(
+        new CustomEvent("updateCheckDone", { detail: { ok: false, error: "late" } }),
+      );
+      expect(checks[1]).toEqual({ ok: false, error: "late" });
+      offCheck();
+      offApply();
+      emitters.get("updateCheckDone")?.({ ok: true, version: "ignored" });
+      expect(checks.length).toBe(2);
     } finally {
       g.window = previous;
     }

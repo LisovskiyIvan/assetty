@@ -91,6 +91,9 @@ pub const Backend = struct {
     job: ?*Job = null,
     /// previews gate separately from pipeline jobs
     preview_job: ?*Job = null,
+    /// Update jobs gate separately: a slow feed fetch must not occupy (or be
+    /// blocked by) the optimize/preview gates.
+    update_job: ?*Job = null,
     job_lock: Gate = .{},
     /// Test seam: receives a finished job instead of the main-thread queue.
     on_job_done: ?*const fn (ctx: ?*anyopaque, job: *Job) void = null,
@@ -449,56 +452,39 @@ pub const Backend = struct {
         return self.appInfoImpl(call.arena);
     }
 
-    /// Compares this build to the release feed's manifest: `{"available",
-    /// "current","version","asset","download_url","notes_url"}` or
-    /// `{"error":..}` when the feed is unreachable. The network work runs on
-    /// an existing job worker; the binding waits for its canonical reply,
-    /// which keeps the TS bridge's `assertUpdateCheck` contract byte-for-byte.
+    /// Starts the feed comparison on the update worker and answers
+    /// `{"started":true}` immediately. The canonical reply arrives as an
+    /// `updateCheckDone` event, so the main thread never waits on the network.
     pub fn updateCheck(self: *Backend, call: *Call) !json.Raw {
-        return self.updateViaJob(call.arena, .update_check, Target.of(call.window), .{});
+        return self.launchUpdate(call.arena, .update_check, Target.of(call.window), .{});
     }
 
-    /// Downloads the newer release, verifies, installs over this program,
-    /// relaunches it and quits so the update takes effect at once:
-    /// `{"installed":true,"version":"..","restarted":true}`;
-    /// `{"installed":false,...,"restarted":false}` when already current;
-    /// `{"error":..}` on failure. `restarted` is false when the new program
-    /// could not be spawned — the install still stands, the user relaunches
-    /// by hand. Like `updateCheck`, the work owns a job worker; the reply
-    /// shape is unchanged.
+    /// Downloads, verifies, installs and relaunches on the update worker;
+    /// answers `{"started":true}` immediately. The canonical reply arrives as
+    /// an `updateApplyDone` event; the app quits only after that event is out.
     pub fn updateApply(self: *Backend, call: *Call) !json.Raw {
-        return self.updateViaJob(call.arena, .update_apply, Target.of(call.window), .{});
+        return self.launchUpdate(call.arena, .update_apply, Target.of(call.window), .{});
     }
 
-    /// Runs the update work on the job worker and hands back the same JSON
-    /// the direct impl returns. `UpdateWait` is stack-owned by this binding;
-    /// the worker transfers the reply text to it before the caller wakes.
-    fn updateViaJob(
+    /// Hands the update work to its own worker slot, like `launch` does for
+    /// pipeline jobs. `spec` carries test overrides; the real bindings use
+    /// the live defaults.
+    fn launchUpdate(
         self: *Backend,
         a: std.mem.Allocator,
         kind: JobKind,
         target: Target,
         spec: UpdateSpec,
     ) !json.Raw {
-        var wait: UpdateWait = .{};
-        const job = self.spawn(target, kind, "", null, 0, null, null, .{
-            .update = .{ .spec = spec, .wait = &wait },
+        if (self.updateBusy()) return json.errorRaw(a, "busy", .{});
+        _ = self.spawn(target, kind, "", null, 0, null, null, .{
+            .update = .{ .spec = spec },
         }) catch |err| switch (err) {
             error.Busy => return json.errorRaw(a, "busy", .{}),
             error.OutOfMemory => return error.OutOfMemory,
             error.SpawnFailed => return json.errorRaw(a, "cannot start a worker thread", .{}),
         };
-        _ = job;
-        wait.mutex.lockUncancelable(self.io);
-        while (!wait.done) wait.cond.waitUncancelable(self.io, &wait.mutex);
-        const reply = wait.reply;
-        const err_text: []const u8 = wait.err_text();
-        wait.mutex.unlock(self.io);
-        if (reply) |text| {
-            defer job_gpa.free(text);
-            return json.raw(try a.dupe(u8, text));
-        }
-        return json.errorRaw(a, "{s}", .{err_text});
+        return json.raw(started_reply);
     }
 
     // ---- implementations --------------------------------------------------
@@ -1189,8 +1175,8 @@ pub const Backend = struct {
     /// `feed`/`exe`/`cache_dir` override the live paths (tests inject a
     /// feed dir, a scratch program and a scratch cache); nulls resolve to
     /// the release feed, the running program and the system cache dir.
-    /// `target` carries the window/app to quit after the reply is out; a
-    /// null app (tests) skips the quit while still exercising the spawn.
+    /// The reply is the canonical JSON text; the worker emits it as the
+    /// `updateApplyDone` event and quits only after that (see `delivered`).
     fn updateApplyImpl(
         self: *Backend,
         a: std.mem.Allocator,
@@ -1199,18 +1185,16 @@ pub const Backend = struct {
         exe: ?[]const u8,
         cache_dir: ?[]const u8,
     ) !json.Raw {
+        _ = target;
         const f = feed orelse try update.feedDefault(a, config.repo);
         const program = exe orelse try std.process.executablePathAlloc(self.io, a);
         const cache = cache_dir orelse try nanoui.path(a, .cache, "assetty");
         switch (update.apply(a, self.io, f, config.repo, update.asset_name, update.comparable(config.version), program, cache)) {
             .installed => |i| {
                 // Spawn now (its success is known synchronously and reported
-                // back) but quit only after the reply reaches the page: the
-                // quit is posted to the main thread, which runs it once this
-                // binding's reply is delivered. `Backend.shutdown` (deferred
-                // in `main`) then turns late job deliveries into no-ops.
+                // in `restarted`). The quit is posted only after the event is
+                // emitted, in `delivered`, so it cannot preempt the result.
                 const restarted = update.relaunch(self.io, program);
-                if (restarted) quitSoon(target);
                 var aw: std.Io.Writer.Allocating = .init(a);
                 errdefer aw.deinit();
                 try aw.writer.print("{{\"installed\":true,\"version\":", .{});
@@ -1230,9 +1214,9 @@ pub const Backend = struct {
         }
     }
 
-    /// Quits the app on the main thread, soon: posted (not called) so the
-    /// binding's `{installed:true}` reply is delivered to the page first and
-    /// the fresh program takes over after. No-op without an app (tests).
+    /// Quits the app on the main thread, soon: posted (not called) from
+    /// `delivered` after `updateApplyDone` is emitted, so the page sees the
+    /// result before the fresh program takes over. No-op without an app.
     fn quitSoon(target: Target) void {
         const app = target.app orelse return;
         // nanoui 0.14: false = never queued (main loop going away) — quitting
@@ -1310,6 +1294,12 @@ pub const Backend = struct {
         return self.preview_job != null;
     }
 
+    fn updateBusy(self: *Backend) bool {
+        self.job_lock.lock();
+        defer self.job_lock.unlock();
+        return self.update_job != null;
+    }
+
     fn spawn(
         self: *Backend,
         target: Target,
@@ -1324,7 +1314,13 @@ pub const Backend = struct {
         self.job_lock.lock();
         defer self.job_lock.unlock();
         const is_preview = kind == .texture_preview;
-        const slot = if (is_preview) &self.preview_job else &self.job;
+        const is_update = kind == .update_check or kind == .update_apply;
+        const slot = if (is_preview)
+            &self.preview_job
+        else if (is_update)
+            &self.update_job
+        else
+            &self.job;
         if (slot.* != null) return error.Busy;
 
         // `job_gpa`, not `self.gpa`: this struct and everything it deep-copies
@@ -1346,19 +1342,15 @@ pub const Backend = struct {
         errdefer {
             if (ratios_copy) |copy| gpa.free(copy);
         }
-        // Update jobs carry a deep copy of their feed/exe/cache overrides and
-        // a pointer to the caller's stack wait slot (valid until signalled).
+        // Update jobs carry a deep copy of their feed/exe/cache overrides.
         var update_copy: ?UpdateJob = null;
         if (options.update) |u| {
             const spec = u.spec;
-            update_copy = .{
-                .spec = .{
-                    .feed = if (spec.feed) |s| try gpa.dupe(u8, s) else null,
-                    .exe = if (spec.exe) |s| try gpa.dupe(u8, s) else null,
-                    .cache = if (spec.cache) |s| try gpa.dupe(u8, s) else null,
-                },
-                .wait = u.wait,
-            };
+            update_copy = .{ .spec = .{
+                .feed = if (spec.feed) |s| try gpa.dupe(u8, s) else null,
+                .exe = if (spec.exe) |s| try gpa.dupe(u8, s) else null,
+                .cache = if (spec.cache) |s| try gpa.dupe(u8, s) else null,
+            } };
         }
         errdefer {
             if (update_copy) |u| u.spec.deinit(gpa);
@@ -1401,9 +1393,12 @@ pub const Backend = struct {
     fn releaseJob(self: *Backend, job: *Job) void {
         self.job_lock.lock();
         defer self.job_lock.unlock();
-        // preview jobs have their own gate: they must not block a pipeline run
+        // preview and update jobs have their own gates: neither blocks a
+        // pipeline run (or each other).
         if (job.kind == .texture_preview) {
             if (self.preview_job == job) self.preview_job = null;
+        } else if (job.kind == .update_check or job.kind == .update_apply) {
+            if (self.update_job == job) self.update_job = null;
         } else {
             if (self.job == job) self.job = null;
         }
@@ -1438,9 +1433,9 @@ const JobKind = enum {
     texture_encode,
     texture_preview,
     export_file,
-    /// The updater's network/verification/install work. Unlike the others
-    /// these jobs do not emit an event: the binding returns their canonical
-    /// JSON reply, so the TS bridge never sees a new wire shape.
+    /// The updater's network/verification/install work. Like the other jobs
+    /// they post a terminal event (`updateCheckDone` / `updateApplyDone`)
+    /// carrying the canonical reply; the binding itself never blocks.
     update_check,
     update_apply,
 };
@@ -1460,37 +1455,10 @@ const UpdateSpec = struct {
 
 const UpdateJob = struct {
     spec: UpdateSpec,
-    wait: *UpdateWait,
 };
 
 const SpawnOptions = struct {
     update: ?UpdateJob = null,
-};
-
-/// The binding's stack slot. The worker owns the reply text until it
-/// transfers the pointer here under `mutex`; the binding then copies it into
-/// its own arena and frees the job-owned text.
-const UpdateWait = struct {
-    mutex: std.Io.Mutex = .init,
-    cond: std.Io.Condition = .init,
-    done: bool = false,
-    reply: ?[]const u8 = null,
-    err_buf: [512]u8 = undefined,
-    err_len: usize = 0,
-
-    fn setError(self: *UpdateWait, comptime fmt: []const u8, args: anytype) void {
-        const written = std.fmt.bufPrint(&self.err_buf, fmt, args) catch {
-            const fallback = "update failed";
-            @memcpy(self.err_buf[0..fallback.len], fallback);
-            self.err_len = fallback.len;
-            return;
-        };
-        self.err_len = written.len;
-    }
-
-    fn err_text(self: *const UpdateWait) []const u8 {
-        return self.err_buf[0..self.err_len];
-    }
 };
 
 /// Guards `Backend.job`. Critical sections are a pointer compare, so a spin
@@ -1816,8 +1784,7 @@ const Job = struct {
     arg: ?[]u8 = null,
     /// The LOD ladder for `optimize_lods` (job-owned copy); null otherwise.
     ratios: ?[]f32 = null,
-    /// Update-worker overrides and the caller's wait slot; null for every
-    /// other kind. The slot stays alive until this job signals it.
+    /// Update-worker overrides (feed/exe/cache); null for every other kind.
     update: ?UpdateJob = null,
     /// Set by `Backend.cancelJob` (main thread), read by the worker at step /
     /// texture / LOD boundaries. Never freed or moved: the job owns it until
@@ -1852,7 +1819,7 @@ const Job = struct {
         /// The base64 PNG `texturePreviewDone` carries.
         preview: Preview,
         /// The canonical JSON reply text of an `updateCheck`/`updateApply`
-        /// run. Transferred to `UpdateWait` before the binding wakes.
+        /// run, emitted as the matching `update*Done` event on the main thread.
         update: []const u8,
     };
 
@@ -1869,25 +1836,9 @@ const Job = struct {
             .update_check, .update_apply => self.runUpdate(),
         }
         self.finish();
-        // Update jobs must not post to the main thread: the binding is
-        // waiting on `UpdateWait` there, so the reply goes straight back and
-        // the gate is released here. No event shape changes.
-        if (self.update) |u| {
-            self.backend.releaseJob(self);
-            u.wait.mutex.lockUncancelable(self.io);
-            if (self.result) |res| switch (res) {
-                .update => |text| {
-                    u.wait.reply = text;
-                    self.result = null; // ownership transferred to the waiter
-                },
-                else => u.wait.setError("update: unexpected result", .{}),
-            } else u.wait.setError("{s}", .{self.err()});
-            u.wait.done = true;
-            u.wait.cond.signal(self.io);
-            u.wait.mutex.unlock(self.io);
-            self.destroy();
-            return;
-        }
+        // All jobs, updates included, post their delivery to the main thread:
+        // that is where the reply event is emitted (and, for apply, where the
+        // quit is posted — after the event).
         self.backend.deliver(self);
     }
 
@@ -2400,7 +2351,33 @@ fn delivered(ctx: ?*anyopaque) callconv(.c) void {
                 .src = e.src,
                 .dst = e.dst,
             }),
-            .update => unreachable, // update jobs signal their waiter instead
+            .update => |text| {
+                // `text` is the canonical reply; the typed wire adds `ok` but
+                // keeps every reply key and value byte-identical.
+                var arena: std.heap.ArenaAllocator = .init(job.gpa);
+                defer arena.deinit();
+                switch (job.kind) {
+                    .update_check => {
+                        const p = events.UpdateCheckDoneWire.fromJson(arena.allocator(), text) catch {
+                            events.UpdateCheckDone.emit(window, .{ .ok = false, .@"error" = "update check failed" });
+                            return;
+                        };
+                        events.UpdateCheckDone.emit(window, p);
+                    },
+                    .update_apply => {
+                        const p = events.UpdateApplyDoneWire.fromJson(arena.allocator(), text) catch {
+                            events.UpdateApplyDone.emit(window, .{ .ok = false, .@"error" = "update failed" });
+                            return;
+                        };
+                        const restarted = p.ok and p.restarted;
+                        events.UpdateApplyDone.emit(window, p);
+                        // Posted after the emit: the page sees the result
+                        // before the app starts quitting.
+                        if (restarted) Backend.quitSoon(job.target);
+                    },
+                    else => unreachable,
+                }
+            },
         }
     } else {
         emitFailure(job, window);
@@ -2431,9 +2408,14 @@ fn emitFailure(job: *Job, window: *nanoui.Window) void {
             .ok = false,
             .@"error" = if (job.err_len > 0) job.err() else "export failed",
         }),
-        // Update jobs hand their reply to a waiting binding; they never post
-        // here, so there is no event to emit.
-        .update_check, .update_apply => {},
+        .update_check => events.UpdateCheckDone.emit(window, .{
+            .ok = false,
+            .@"error" = if (job.err_len > 0) job.err() else "update check failed",
+        }),
+        .update_apply => events.UpdateApplyDone.emit(window, .{
+            .ok = false,
+            .@"error" = if (job.err_len > 0) job.err() else "update failed",
+        }),
     }
 }
 
@@ -3373,12 +3355,16 @@ test "updateApply installs, relaunches the probe and reports restarted" {
     } else return error.Timeout;
 }
 
-test "update jobs deliver the canonical check and apply replies" {
+test "update jobs answer started and deliver the canonical check and apply replies" {
     core.update_key.useTestKey();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var b = testBackend();
+    var got: Collector = .{};
+    b.on_job_done = &Collector.collect;
+    b.on_job_done_ctx = &got;
+    defer b.on_job_done = null;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3387,22 +3373,38 @@ test "update jobs deliver the canonical check and apply replies" {
     try writeFeedManifest(a, feed, update.comparable(config.version));
     const url = try std.fmt.allocPrint(a, "file://{s}", .{try std.Io.Dir.cwd().realPathFileAlloc(testing.io, feed, a)});
 
-    const checked = try b.updateViaJob(a, .update_check, .{}, .{ .feed = url });
-    var parsed = try std.json.parseFromSlice(std.json.Value, a, checked.text, .{});
-    defer parsed.deinit();
-    const o = parsed.value.object;
-    try testing.expect(!o.get("available").?.bool);
-    try testing.expectEqualStrings(update.comparable(config.version), o.get("version").?.string);
-    for ([_][]const u8{ "current", "version", "asset", "download_url", "notes_url" }) |key| {
-        try testing.expect(o.get(key) != null);
+    // The binding returns immediately; it never waits on a condition variable.
+    const checked = try b.launchUpdate(a, .update_check, .{}, .{ .feed = url });
+    try testing.expectEqualStrings(started_reply, checked.text);
+    try testing.expect(b.updateBusy());
+    got.wait();
+    try testing.expect(got.ok);
+    try testing.expect(!b.updateBusy());
+    const check_text = got.update_text orelse return error.TestUnexpectedResult;
+    defer testing.allocator.free(check_text);
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, check_text, .{});
+        defer parsed.deinit();
+        const o = parsed.value.object;
+        try testing.expect(!o.get("available").?.bool);
+        try testing.expectEqualStrings(update.comparable(config.version), o.get("version").?.string);
+        for ([_][]const u8{ "current", "version", "asset", "download_url", "notes_url" }) |key| {
+            try testing.expect(o.get(key) != null);
+        }
     }
 
-    const applied = try b.updateViaJob(a, .update_apply, .{}, .{
+    got = .{};
+    const applied = try b.launchUpdate(a, .update_apply, .{}, .{
         .feed = url,
         .exe = "/nonexistent/assetty",
         .cache = "/nonexistent/cache",
     });
-    var parsed2 = try std.json.parseFromSlice(std.json.Value, a, applied.text, .{});
+    try testing.expectEqualStrings(started_reply, applied.text);
+    got.wait();
+    try testing.expect(got.ok);
+    const apply_text = got.update_text orelse return error.TestUnexpectedResult;
+    defer testing.allocator.free(apply_text);
+    var parsed2 = try std.json.parseFromSlice(std.json.Value, a, apply_text, .{});
     defer parsed2.deinit();
     const o2 = parsed2.value.object;
     try testing.expect(!o2.get("installed").?.bool);
@@ -4862,6 +4864,8 @@ const Collector = struct {
     quality: u8 = 0,
     max_size: u32 = 0,
     mips: bool = true,
+    /// Snapshot of the canonical update reply (job-owned text dies with it).
+    update_text: ?[]u8 = null,
 
     fn collect(ctx: ?*anyopaque, job: *Job) void {
         const self: *Collector = @ptrCast(@alignCast(ctx orelse return));
@@ -4877,7 +4881,7 @@ const Collector = struct {
                 self.mips = t.generate_mips;
             },
             .preview, .exported => {},
-            .update => unreachable,
+            .update => |text| self.update_text = testing.allocator.dupe(u8, text) catch null,
         };
         self.mutex.unlock();
         job.backend.releaseJob(job);
