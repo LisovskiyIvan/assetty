@@ -160,3 +160,11 @@ describe("host-shape guards", () => {
     expect(throws(() => assertTextureRules([{ slot: 42 }]))).toBe(true);
   });
 });
+
+describe("canonical busy payloads", () => {
+  test("host { error: 'busy' } text is recognized as busy", () => {
+    expect(isBusyError(new Error('{"error":"busy"}'))).toBe(true);
+    expect(isBusyError("job in progress")).toBe(true);
+    expect(isBusyError("out of memory")).toBe(false);
+  });
+});

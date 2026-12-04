@@ -1,7 +1,7 @@
 /** Textures tab mount + preview/encode runs + reload + subscriptions. */
 import { app } from "../../app";
 import { isMissingMethodError, notify } from "../../notify";
-import { onLang, t } from "../../i18n";
+import { bindI18n, onLang, t } from "../../i18n";
 import { el, fmtBytes } from "../../ui";
 import {
   errMessage,
@@ -14,14 +14,7 @@ import {
   isTabVisible,
   notifyJobError,
 } from "../../guards";
-import {
-  claimJob,
-  getJob,
-  jobLabelKey,
-  onJobChange,
-  releaseJob,
-  setJobCancelling,
-} from "../../jobs";
+import { createJobSession, getJob, jobLabelKey, onJobChange } from "../../jobs";
 import { clearTextureOverride, replaceTextureOverride, onSettingsChange } from "../../settings";
 import type { TextureOverride } from "../../settings";
 import type { EncodeResult, ImageInfo, TexturePreview } from "../../types";
@@ -45,8 +38,8 @@ interface ActiveEncode {
 export function mountTextures(): TabHandle {
   const root = el("div", { class: "tab-body textures-tab" });
   const main = el("div", { class: "tab-main" });
-  const headLabel = el("span", { text: t("tex.images") });
-  const headNote = el("span", { class: "muted mono", text: t("tex.viewApply") });
+  const headLabel = el("span", { i18n: "tex.images" });
+  const headNote = el("span", { class: "muted mono", i18n: "tex.viewApply" });
   const head = el("div", { class: "panel-head" }, headLabel, headNote);
   const listHost = el("div", { class: "texture-list" });
 
@@ -58,7 +51,11 @@ export function mountTextures(): TabHandle {
   root.append(main, side);
 
   let images: ImageInfo[] = [];
-  let selected = -1;
+  /** Selection lives on App, not in a per-tab mirror. */
+  const selected = (): number => app.selectedTexture;
+  const setSelected = (index: number): void => {
+    app.selectedTexture = index;
+  };
   /** Guards the settings subscription against this tab's own override writes. */
   const selfEdit = createSettingsEdit();
 
@@ -78,8 +75,9 @@ export function mountTextures(): TabHandle {
   let activeEncode: ActiveEncode | null = null;
   /** Cancel requested: the terminal encode-done event is still pending. */
   let cancellingEncode = false;
-  const encodeSeq = createSeq();
-  let encodeTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Shared encode lifecycle (gate, generation, timeout, cancel). */
+  const encodeSession = createJobSession(ENCODE_TIMEOUT_MS);
+  let encodeToken = -1;
   const results = new Map<number, EncodeResult>();
   const compares = new Map<number, CompareImages>();
   /** Bumped when the model changes so late compare loads cannot land on it. */
@@ -96,7 +94,7 @@ export function mountTextures(): TabHandle {
       listHost,
       {
         images,
-        selected,
+        selected: selected(),
         previewing,
         activeEncodeIndex: activeEncode?.index ?? null,
       },
@@ -111,7 +109,7 @@ export function mountTextures(): TabHandle {
       side,
       {
         images,
-        selected,
+        selected: selected(),
         preview,
         previewing,
         previewError,
@@ -149,7 +147,12 @@ export function mountTextures(): TabHandle {
           if (!saveRes.path) return;
           try {
             const eff = effectiveFor(img);
-            const res = await app.bridge.exportTexture(src, img.index, saveRes.path, JSON.stringify(eff));
+            const res = await app.bridge.exportTexture(
+              src,
+              img.index,
+              saveRes.path,
+              JSON.stringify(eff),
+            );
             notify(
               t("tex.exported", {
                 name: saveRes.path.split(/[/\\]/).pop() ?? saveRes.path,
@@ -246,7 +249,7 @@ export function mountTextures(): TabHandle {
   }
 
   function selectImage(index: number): void {
-    selected = index;
+    setSelected(index);
     if (app.viewer) {
       app.viewer.setPreviewTexture(index);
     }
@@ -265,7 +268,7 @@ export function mountTextures(): TabHandle {
 
   /** Close the detail panel (✕ button or Escape). */
   function deselect(): void {
-    selected = -1;
+    setSelected(-1);
     previewSeq.bump(); // cancel any in-flight preview
     preview = null;
     previewing = null;
@@ -279,27 +282,23 @@ export function mountTextures(): TabHandle {
   /* ---------------------------------------------------------------- encodes */
 
   function clearEncodeState(): void {
-    if (encodeTimer) {
-      clearTimeout(encodeTimer);
-      encodeTimer = null;
-    }
-    releaseJob("encode");
+    encodeSession.clearTimeout();
+    encodeSession.end("encode");
     activeEncode = null;
     cancellingEncode = false;
+    encodeToken = -1;
   }
 
   /** Timeout never frees the gate: the terminal event is still owed, so keep
    * waiting (and keep Cancel available). Re-arms until the done event lands. */
   function armEncodeTimer(token: number): void {
-    if (encodeTimer) clearTimeout(encodeTimer);
-    encodeTimer = setTimeout(() => {
-      encodeTimer = null;
-      if (!encodeSeq.check(token) || !activeEncode) return;
+    encodeSession.armTimeout(token, () => {
+      if (!activeEncode) return;
       renderList();
       renderSide();
       notify(t("job.stillRunning"), "info");
       armEncodeTimer(token);
-    }, ENCODE_TIMEOUT_MS);
+    });
   }
 
   /** Neutral end of a user-cancelled encode: info, never error; kept results stay. */
@@ -318,26 +317,22 @@ export function mountTextures(): TabHandle {
    */
   async function cancelEncode(): Promise<void> {
     if (!activeEncode || cancellingEncode) return;
-    const token = activeEncode.token;
+    const token = encodeToken;
     cancellingEncode = true;
-    setJobCancelling("encode", true);
     renderList();
     renderSide();
-    let accepted = false;
-    let failed = false;
-    try {
-      accepted = (await app.bridge.cancelJob()).cancelled;
-    } catch (err) {
-      failed = true;
-      notify(t("job.cancelFail", { message: errMessage(err) }), "error");
-    }
-    if (activeEncode?.token !== token) return; // finished while the RPC flew
-    if (!accepted) {
+    const result = await encodeSession.requestCancel(
+      "encode",
+      token,
+      () => app.bridge.cancelJob().then((res) => res.cancelled),
+      (err) => notify(t("job.cancelFail", { message: errMessage(err) }), "error"),
+    );
+    if (!result.active || activeEncode?.token !== token) return;
+    if (!result.accepted) {
       cancellingEncode = false;
-      setJobCancelling("encode", false);
       renderList();
       renderSide();
-      if (!failed) notify(t("job.stillRunning"), "info");
+      if (!result.failed) notify(t("job.stillRunning"), "info");
     }
   }
 
@@ -349,7 +344,7 @@ export function mountTextures(): TabHandle {
     compares.delete(index);
     renderList();
     renderSide();
-    if (selected === index) void loadCompare(index, result);
+    if (selected() === index) void loadCompare(index, result);
     notify(
       t("tex.encodeDone", {
         index,
@@ -375,12 +370,12 @@ export function mountTextures(): TabHandle {
     ]);
     if (!compareGen.check(gen)) return;
     compares.set(index, { before: before ?? previewUrlFor(preview, index), after });
-    if (selected === index) renderSide();
+    if (selected() === index) renderSide();
   }
 
   async function startEncode(): Promise<void> {
     const path = app.viewPath;
-    const img = images.find((i) => i.index === selected);
+    const img = images.find((i) => i.index === selected());
     if (!path || !img || activeEncode) return;
     if (effectiveFor(img).skip) {
       // the row is marked "skip" in optimize overrides — encoding it anyway
@@ -393,27 +388,28 @@ export function mountTextures(): TabHandle {
       notify(t("job.busyNote", { job: t(jobLabelKey(other.kind)) }), "error");
       return;
     }
-    const token = encodeSeq.next();
-    if (!claimJob("encode")) {
+    const token = encodeSession.begin("encode");
+    if (token === null) {
       const owner = getJob().kind;
       notify(t("job.busyNote", { job: t(jobLabelKey(owner ?? "encode")) }), "error");
       return;
     }
+    encodeToken = token;
     activeEncode = { token, index: img.index, path };
     cancellingEncode = false;
     renderList();
     renderSide();
     try {
       const call = await app.bridge.textureEncode(path, img.index, effectiveFor(img));
-      if (!encodeSeq.check(token) || activeEncode?.token !== token) return;
+      if (!encodeSession.check(token) || activeEncode?.token !== token) return;
       if (call.started) {
         armEncodeTimer(token);
         return;
       }
-      releaseJob("encode");
+      encodeSession.end("encode");
       applyEncode(img.index, call.result);
     } catch (err) {
-      if (!encodeSeq.check(token)) return;
+      if (!encodeSession.check(token)) return;
       clearEncodeState();
       renderList();
       renderSide();
@@ -480,22 +476,19 @@ export function mountTextures(): TabHandle {
   // Instant language switch: every string in this tab re-renders from the
   // active dictionary (the row editor keeps no static text of its own).
   const offLang = onLang(() => {
-    headLabel.textContent = t("tex.images");
-    headNote.textContent = t("tex.viewApply");
-    bar.applyHint.textContent = t("tex.previewDry");
-    bar.firstRunHint.textContent = t("tex.firstRun");
     applyFlow.syncLang();
     renderList();
     renderSide();
+    bindI18n(root);
   });
 
   /* ------------------------------------------------------------------ reload */
 
   async function reload(): Promise<void> {
     const path = app.viewPath;
-    const keep = selected;
+    const keep = selected();
     images = [];
-    selected = -1;
+    setSelected(-1);
     preview = null;
     previewing = null;
     previewError = null;
@@ -523,10 +516,10 @@ export function mountTextures(): TabHandle {
       }
     }
     /* Keep the selection when the same image survives the reload, else deselect. */
-    selected = images.some((i) => i.index === keep) ? keep : -1;
+    setSelected(images.some((i) => i.index === keep) ? keep : -1);
     renderList();
     renderSide();
-    if (selected >= 0) void requestPreview(selected);
+    if (selected() >= 0) void requestPreview(selected());
   }
 
   const offView = app.on("view", () => {
@@ -555,7 +548,7 @@ export function mountTextures(): TabHandle {
       return;
     }
     if (cancellingEncode) return; // terminal event still pending
-    if (selected >= 0) deselect();
+    if (selected() >= 0) deselect();
   };
   document.addEventListener("keydown", onKey);
 
@@ -586,13 +579,10 @@ export function mountTextures(): TabHandle {
       applyFlow.dispose();
       // Unmount never frees an in-flight gate: the backend still owns it.
       if (!activeEncode) clearEncodeState();
-      else if (encodeTimer) {
-        clearTimeout(encodeTimer);
-        encodeTimer = null;
-      }
+      else encodeSession.clearTimeout();
       clearPreviewTimer();
       previewSeq.bump();
-      encodeSeq.bump();
+      encodeSession.bump();
       compareGen.bump();
     },
   };

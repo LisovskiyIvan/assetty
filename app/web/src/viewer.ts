@@ -38,6 +38,7 @@ import "@babylonjs/loaders/glTF/2.0/Extensions/KHR_lights_punctual";
 import { b64ToBytes } from "./bridge";
 import { t } from "./i18n";
 import { notify } from "./notify";
+import { registerViewerScene, sharedEnvironmentUrl } from "./sceneWorkspace";
 
 /** glTF container extension the viewer feeds to Babylon's SceneLoader. */
 export type ModelExt = ".glb" | ".gltf";
@@ -49,8 +50,7 @@ export function modelExt(path: string): ModelExt {
 }
 
 /** Vendored prefiltered IBL (specular + irradiance polynomials) in `public/env/`. */
-export const ENVIRONMENT_URL = (): string =>
-  new URL("env/environmentSpecular.env", document.baseURI).href;
+export const ENVIRONMENT_URL = sharedEnvironmentUrl;
 
 export interface ExplorerSelection {
   kind: "node" | "mesh" | "material" | "texture" | "animation";
@@ -77,12 +77,14 @@ export interface ExplorerData {
 }
 
 export class ViewerScene {
+  readonly label: string;
   readonly canvas: HTMLCanvasElement;
   readonly engine: Engine;
   readonly scene: Scene;
   readonly camera: ArcRotateCamera;
   readonly highlight: HighlightLayer;
   private resizeObserver: ResizeObserver;
+  private readonly unregisterScene: () => void;
   private inputAbort = new AbortController();
   private disposed = false;
   /** True between a successful model/demo load and the next clearScene(). */
@@ -102,7 +104,9 @@ export class ViewerScene {
   onProgress?: (label: string | null) => void;
 
   constructor(canvas: HTMLCanvasElement, label = "scene") {
+    this.label = label;
     this.canvas = canvas;
+    this.unregisterScene = registerViewerScene(this);
     this.engine = new Engine(canvas, true, {
       antialias: true,
       // DPR is clamped by hand below: adaptToDeviceRatio would render at the
@@ -219,7 +223,7 @@ export class ViewerScene {
   }
 
   private setupEnvironment(): void {
-    const url = ENVIRONMENT_URL();
+    const url = sharedEnvironmentUrl();
     const env = CubeTexture.CreateFromPrefilteredData(url, this.scene);
     env.name = "environmentSpecular.env";
     env.level = 1;
@@ -348,7 +352,9 @@ export class ViewerScene {
 
   isTextureSession(): boolean {
     return this.scene.meshes.some(
-      (m) => m.name.toLowerCase().includes("previewsphere") || m.name.toLowerCase().includes("spheremesh"),
+      (m) =>
+        m.name.toLowerCase().includes("previewsphere") ||
+        m.name.toLowerCase().includes("spheremesh"),
     );
   }
 
@@ -667,6 +673,7 @@ export class ViewerScene {
     } catch {
       // No DOM (bun tests) — nothing bound to detach.
     }
+    this.unregisterScene();
     this.scene.dispose();
     this.engine.dispose();
   }

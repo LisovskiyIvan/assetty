@@ -1087,6 +1087,33 @@ export function onLang(cb: () => void): () => void {
 }
 
 /**
+ * One declarative binder for STATIC strings. Mark nodes with `data-i18n`
+ * (textContent), `data-i18n-title`, `data-i18n-aria`, or
+ * `data-i18n-placeholder`; `data-i18n-args` may hold a JSON params object.
+ * Dynamic/interpolated text (toasts, progress, paths, log lines) stays with
+ * direct `t()` calls at render time and is deliberately not attributed.
+ */
+export function bindI18n(root: ParentNode = document): void {
+  const nodes = root.querySelectorAll<HTMLElement>(
+    "[data-i18n],[data-i18n-title],[data-i18n-aria],[data-i18n-placeholder]",
+  );
+  for (const node of Array.from(nodes)) {
+    let params: Record<string, string | number> | undefined;
+    try {
+      const raw = node.dataset.i18nArgs;
+      if (raw) params = JSON.parse(raw) as Record<string, string | number>;
+    } catch {
+      params = undefined;
+    }
+    const d = node.dataset;
+    if (d.i18n) node.textContent = t(d.i18n, params);
+    if (d.i18nTitle) node.title = t(d.i18nTitle, params);
+    if (d.i18nAria) node.setAttribute("aria-label", t(d.i18nAria, params));
+    if (d.i18nPlaceholder) (node as HTMLInputElement).placeholder = t(d.i18nPlaceholder, params);
+  }
+}
+
+/**
  * Localized string for `key` with `{name}` interpolation. Falls back to the
  * EN text (then to the key itself) so a missing RU entry never blanks the UI.
  */

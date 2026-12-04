@@ -231,21 +231,42 @@ export function normalizePreviewDone(raw: unknown): TexturePreviewDoneEvent {
   };
 }
 
-/** Subscribes to one backend event plus the DOM fallbacks (nanoui may dispatch DOM events). */
+/**
+ * Single DOM event bus for backend events. A native subscription is opened at
+ * most once per (backend, event) and only forwards its payload into DOM as a
+ * CustomEvent; every caller listens on the same two DOM event names. Hosts that
+ * dispatch DOM events directly (demo / headless checks) feed the same stream,
+ * so there is one handler shape and no native+DOM double delivery per callback.
+ */
+const nativeStreams = new WeakMap<NativeBackend, Map<string, () => void>>();
+
+function ensureNativeStream(native: NativeBackend, event: string): void {
+  let streams = nativeStreams.get(native);
+  if (!streams) {
+    streams = new Map();
+    nativeStreams.set(native, streams);
+  }
+  if (streams.has(event)) return;
+  const off = native.on(event, (payload) => {
+    window.dispatchEvent(new CustomEvent(`nanoui:${event}`, { detail: payload ?? {} }));
+  });
+  streams.set(event, off);
+}
+
 export function subscribeBridge(
   native: NativeBackend | null,
   event: string,
   cb: (payload: unknown) => void,
 ): () => void {
-  const offs: Array<() => void> = [];
-  if (native) offs.push(native.on(event, cb));
+  if (native) ensureNativeStream(native, event);
   const domHandler = (e: Event) => cb((e as CustomEvent).detail ?? {});
   for (const name of [`nanoui:${event}`, event]) {
     window.addEventListener(name, domHandler);
-    offs.push(() => window.removeEventListener(name, domHandler));
   }
   return () => {
-    for (const off of offs) off();
+    for (const name of [`nanoui:${event}`, event]) {
+      window.removeEventListener(name, domHandler);
+    }
   };
 }
 

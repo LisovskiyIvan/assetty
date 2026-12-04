@@ -126,3 +126,14 @@ describe("parseSettingsText", () => {
     expect(threw).toBe(true);
   });
 });
+
+describe("single theme/language source", () => {
+  test("defaults carry both canonical control values", () => {
+    const defaults = defaultSettings();
+    expect(defaults.theme).toBe("dark");
+    expect(defaults.language).toBe("en");
+    const merged = mergeSettings({ theme: "light", language: "ru" }, false);
+    expect(merged.theme).toBe("light");
+    expect(merged.language).toBe("ru");
+  });
+});

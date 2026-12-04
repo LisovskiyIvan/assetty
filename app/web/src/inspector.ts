@@ -20,8 +20,9 @@
 import type { Scene } from "@babylonjs/core/scene";
 import { t } from "./i18n";
 import { notify } from "./notify";
-import { themeMode } from "./settings";
+import { inspectorOpenPref, setInspectorOpenPref, themeMode } from "./settings";
 import { errMessage } from "./guards";
+import { el } from "./ui";
 
 interface InspectorToken {
   dispose(): Promise<void>;
@@ -122,4 +123,116 @@ export class InspectorDock {
   async detach(): Promise<void> {
     if (this.scene) await this.hide();
   }
+}
+
+/**
+ * Session policy for the inspector, moved out of the shell: the shell only
+ * routes tabs; this controller owns the button, the leave/return state and the
+ * two window lifecycle hooks. The open/closed preference stays in settings.
+ */
+export interface InspectorController {
+  readonly dock: InspectorDock;
+  readonly button: HTMLButtonElement;
+  readonly wasOpenOnLeave: boolean;
+  toggle(): Promise<void>;
+  onTabSelected(id: string): void;
+  syncChrome(): void;
+}
+
+export function createInspectorController(opts: {
+  root: HTMLElement;
+  getScene: () => Scene | null;
+  isViewerActive: () => boolean;
+  showViewer: () => void;
+}): InspectorController {
+  const dock = createInspectorDock(() => syncChrome());
+  /** The inspector was open when the user left the Viewer tab (session-only). */
+  let leftWithOpen = false;
+  /** A tab return is waiting for the scene/load to re-open against. */
+  let pendingReopen = false;
+
+  const button = el("button", {
+    class: "small",
+    i18n: "topbar.inspector",
+    i18nTitle: "topbar.inspectorTitle",
+    onclick: () => void toggle(),
+  }) as HTMLButtonElement;
+
+  function syncChrome(): void {
+    const open = dock.isOpen;
+    button.classList.toggle("active", open);
+    opts.root.classList.toggle("inspector-open", open);
+  }
+
+  async function toggle(): Promise<void> {
+    if (!opts.getScene()) opts.showViewer();
+    const scene = opts.getScene();
+    // The inspector lazy-loads its bundle: show the busy state so a second
+    // click during the import isn't silently swallowed.
+    button.disabled = true;
+    button.setAttribute("aria-busy", "true");
+    try {
+      await dock.toggle(scene);
+      // A manual toggle is an explicit preference: persist it (a no-scene
+      // toggle only reports the missing model and must not clobber it).
+      if (scene) setInspectorOpenPref(dock.isOpen);
+    } finally {
+      button.disabled = false;
+      button.removeAttribute("aria-busy");
+      syncChrome();
+    }
+  }
+
+  window.addEventListener("assetty:scene-disposing", (ev) => {
+    const scene = (ev as CustomEvent).detail?.scene ?? null;
+    if (scene && dock.boundScene === scene) {
+      void dock.detach().then(() => syncChrome());
+    }
+  });
+
+  window.addEventListener("assetty:viewer-loaded", () => {
+    if (!opts.isViewerActive() || dock.isOpen) {
+      pendingReopen = false;
+      return;
+    }
+    const scene = opts.getScene();
+    if (!scene) return;
+    if (pendingReopen || inspectorOpenPref()) {
+      pendingReopen = false;
+      void dock.show(scene).then(() => syncChrome());
+    }
+  });
+
+  function onTabSelected(id: string): void {
+    if (id !== "viewer") {
+      pendingReopen = false;
+      if (dock.isOpen) {
+        // The inspector belongs to the Viewer scene: leaving hides it, but a
+        // return re-opens the same config (tracked by `leftWithOpen`).
+        leftWithOpen = true;
+        void dock.hide().then(() => syncChrome());
+      }
+      return;
+    }
+    if (!leftWithOpen) return;
+    leftWithOpen = false;
+    pendingReopen = true;
+    const scene = opts.getScene();
+    if (scene) {
+      pendingReopen = false;
+      void dock.show(scene).then(() => syncChrome());
+    }
+  }
+
+  syncChrome();
+  return {
+    dock,
+    button,
+    get wasOpenOnLeave() {
+      return leftWithOpen;
+    },
+    toggle,
+    onTabSelected,
+    syncChrome,
+  };
 }

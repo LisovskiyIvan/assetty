@@ -3,22 +3,21 @@ import { app } from "./app";
 import { checkKtx2Assets, configureKtx2, reportDecoderFailure } from "./ktx2";
 import { checkMeshoptAssets, configureMeshopt, reportMeshoptFailure } from "./meshopt";
 import { logHistory, notify, onLog } from "./notify";
-import { createInspectorDock } from "./inspector";
+import { createInspectorController } from "./inspector";
+import { primaryScene } from "./sceneWorkspace";
 import { Logger } from "@babylonjs/core/Misc/logger";
 import {
   applySettingsText,
   loadSettings,
-  onSettingsChange,
   saveSettings,
-  setLanguage,
   settingsToJson,
   getRecentDirs,
   inspectorOpenPref,
-  setInspectorOpenPref,
+  setLanguage,
   themeMode,
   toggleTheme,
 } from "./settings";
-import { lang, onLang, setLang, t } from "./i18n";
+import { bindI18n, lang, onLang, t } from "./i18n";
 import { clear, el, fmtBytes, fmtCompact, statChip, basename } from "./ui";
 import type { StatChip } from "./ui";
 import { mountViewer } from "./tabs/viewer";
@@ -74,8 +73,8 @@ const modePill = el("span", { class: "pill" });
 
 const openBtn = el("button", {
   class: "primary",
-  text: t("topbar.open"),
-  title: t("topbar.openTitle"),
+  i18n: "topbar.open",
+  i18nTitle: "topbar.openTitle",
   onclick: () => void app.pickAndOpen(),
 });
 
@@ -83,8 +82,8 @@ const openBtn = el("button", {
 const caretBtn = el("button", {
   class: "primary caret",
   text: "▾",
-  title: t("topbar.openCaret"),
-  ["aria-label"]: t("topbar.openCaret"),
+  i18nTitle: "topbar.openCaret",
+  i18nAria: "topbar.openCaret",
   onclick: (ev: Event) => {
     ev.stopPropagation();
     void toggleRecentMenu();
@@ -355,7 +354,10 @@ async function handleDroppedImages(files: File[]): Promise<void> {
     let totalSize = 0;
     for (const f of files) totalSize += f.size;
     if (totalSize > 128 * 1024 * 1024) {
-      notify(t("drop.failed", { message: `Total size too large (${fmtBytes(totalSize)})` }), "error");
+      notify(
+        t("drop.failed", { message: `Total size too large (${fmtBytes(totalSize)})` }),
+        "error",
+      );
       return;
     }
 
@@ -409,122 +411,26 @@ async function handleDroppedFile(file: File): Promise<void> {
 }
 
 /**
- * The inspector belongs to the Viewer scene and renders inline in its canvas
- * pane (explorer LEFT, canvas CENTER, properties RIGHT — one container, one
- * shared selection).
- *
- * Session policy: closed by default; leaving the Viewer tab hides it but
- * remembers that it was open, and returning re-opens it. Leaving it closed
- * stays closed. The persisted `viewer.inspector_open` preference (default
- * false) decides whether a fresh model load auto-opens it; every manual ⌘I
- * toggle rewrites the preference.
+ * Inspector orchestration (leave/return session policy, button, lifecycle
+ * hooks) lives in src/inspector.ts. The shell is only a tab router.
  */
-const inspectorDock = createInspectorDock(() => syncInspectorChrome());
-/** The inspector was open when the user left the Viewer tab (session-only). */
-let leftWithOpen = false;
-/** A tab return is waiting for the scene/load to re-open against. */
-let pendingReopen = false;
-
-const inspectorBtn = el("button", {
-  class: "small",
-  text: t("topbar.inspector"),
-  title: t("topbar.inspectorTitle"),
-  onclick: () => void toggleInspector(),
+const appRoot = el("div", { id: "app" });
+const inspector = createInspectorController({
+  root: appRoot,
+  getScene: () => primaryScene() ?? app.viewer?.scene ?? null,
+  isViewerActive: () => activeTab === "viewer",
+  showViewer: () => selectTab("viewer"),
 });
+const inspectorBtn = inspector.button;
 
-const themeBtn = el("button", {
-  class: "small theme-toggle",
-  text: "☾",
-  title: t("topbar.themeToLight"),
-  onclick: () => toggleTheme(),
-});
-
-/** Segmented EN | RU switch, sitting next to the theme quick-toggle. */
-const langEnBtn = el("button", {
-  class: "small",
-  text: "EN",
-  title: "English",
-  onclick: () => switchLanguage("en"),
-});
-const langRuBtn = el("button", {
-  class: "small",
-  text: "RU",
-  title: "Русский",
-  onclick: () => switchLanguage("ru"),
-});
-const langSwitch = el("div", { class: "segmented lang-switch" }, langEnBtn, langRuBtn);
-
-function switchLanguage(next: "en" | "ru"): void {
-  if (lang() === next) return;
-  setLang(next);
-  setLanguage(next);
-}
-
-function syncLangSwitch(): void {
-  const active = lang();
-  langEnBtn.classList.toggle("active", active === "en");
-  langRuBtn.classList.toggle("active", active === "ru");
-}
-
-function syncThemeButton(): void {
-  const light = themeMode() === "light";
-  themeBtn.textContent = light ? "☀" : "☾";
-  themeBtn.title = light ? t("topbar.themeToDark") : t("topbar.themeToLight");
-  themeBtn.setAttribute("aria-label", themeBtn.title);
-}
-
-onSettingsChange(syncThemeButton);
+// Static labels are declarative (data-i18n); one binder handles the whole
+// shell and every tab. Dynamic surfaces re-render through their own onLang.
 onLang(() => {
-  syncThemeButton();
-  syncLangSwitch();
-  openBtn.textContent = t("topbar.open");
-  openBtn.title = t("topbar.openTitle");
-  caretBtn.title = t("topbar.openCaret");
-  caretBtn.setAttribute("aria-label", t("topbar.openCaret"));
-  if (!recentMenu.hidden) void renderRecentMenu();
-  inspectorBtn.textContent = t("topbar.inspector");
-  inspectorBtn.title = t("topbar.inspectorTitle");
-  infoBtn.title = t("topbar.recent");
-  popoverTitle.textContent = t("topbar.recent");
-  popoverCount.textContent = t("topbar.last20");
-  for (const btn of Array.from(tabBar.children)) {
-    const def = TAB_DEFS.find((d) => d.id === (btn as HTMLElement).dataset.tab);
-    if (def) btn.textContent = t(def.key);
-  }
+  bindI18n(document);
   renderBanner();
   renderLog();
+  if (!recentMenu.hidden) void renderRecentMenu();
 });
-syncThemeButton();
-syncLangSwitch();
-
-function syncInspectorChrome(): void {
-  const open = inspectorDock.isOpen;
-  inspectorBtn.classList.toggle("active", open);
-  appRoot?.classList.toggle("inspector-open", open);
-}
-
-async function toggleInspector(): Promise<void> {
-  if (!app.viewer?.scene) {
-    // Nothing rendered yet: point at the Viewer tab; the toggle below then
-    // reports that a model is needed.
-    selectTab("viewer");
-  }
-  const scene = app.viewer?.scene ?? null;
-  // The inspector lazy-loads its bundle: show the busy state so a second
-  // click during the import isn't silently swallowed.
-  inspectorBtn.disabled = true;
-  inspectorBtn.setAttribute("aria-busy", "true");
-  try {
-    await inspectorDock.toggle(scene);
-    // A manual toggle is an explicit preference: persist it (a no-scene toggle
-    // only reports the missing model and must not clobber the stored value).
-    if (scene) setInspectorOpenPref(inspectorDock.isOpen);
-  } finally {
-    inspectorBtn.disabled = false;
-    inspectorBtn.removeAttribute("aria-busy");
-    syncInspectorChrome();
-  }
-}
 
 const status = {
   fps: statChip("FPS"),
@@ -556,11 +462,11 @@ status.disk.el.dataset.chip = "disk";
 /* ------------------------------------------------ statusbar: log popover */
 
 const logList = el("div", { class: "log-list" });
-const popoverTitle = el("span", { text: t("topbar.recent") });
-const popoverCount = el("span", { class: "muted mono", text: t("topbar.last20") });
+const popoverTitle = el("span", { i18n: "topbar.recent" });
+const popoverCount = el("span", { class: "muted mono", i18n: "topbar.last20" });
 const logPopover = el(
   "div",
-  { class: "status-popover", title: t("topbar.recent") },
+  { class: "status-popover", i18nTitle: "topbar.recent" },
   el("div", { class: "popover-head" }, popoverTitle, popoverCount),
   logList,
 );
@@ -617,14 +523,13 @@ onLog((message, kind) => {
   if (!logPopover.hidden) renderLog();
 });
 
-const appRoot = el("div", { id: "app" });
 appRoot.append(
   el(
     "header",
     { class: "topbar" },
     el("span", { class: "brand", text: "assetty" }),
     tabBar,
-    el("div", { class: "topbar-actions" }, modePill, langSwitch, themeBtn, inspectorBtn, openSplit),
+    el("div", { class: "topbar-actions" }, modePill, inspectorBtn, openSplit),
   ),
   banner,
   content,
@@ -640,6 +545,7 @@ appRoot.append(
 document.body.append(appRoot);
 appRoot.append(recentMenu);
 document.body.append(dropOverlay);
+bindI18n(document);
 
 /* ------------------------------------------------------------------ banner */
 
@@ -701,26 +607,7 @@ function selectTab(id: TabId): void {
   }
   handle.el.style.display = "";
   handle.activate();
-  if (id !== "viewer") {
-    pendingReopen = false;
-    if (inspectorDock.isOpen) {
-      // The inspector belongs to the Viewer scene: leaving the tab hides it,
-      // but returning re-opens the same config (tracked by `leftWithOpen`).
-      leftWithOpen = true;
-      void inspectorDock.hide().then(() => syncInspectorChrome());
-    }
-  } else if (leftWithOpen) {
-    // Back on the Viewer tab with the inspector left open: re-open now when
-    // the scene is already there, else wait for the load to finish (the
-    // viewer-loaded hook below consumes `pendingReopen`).
-    leftWithOpen = false;
-    pendingReopen = true;
-    const scene = app.viewer?.scene ?? null;
-    if (scene) {
-      pendingReopen = false;
-      void inspectorDock.show(scene).then(() => syncInspectorChrome());
-    }
-  }
+  inspector.onTabSelected(id);
 }
 
 for (const def of TAB_DEFS) {
@@ -728,7 +615,7 @@ for (const def of TAB_DEFS) {
     el("button", {
       class: "tab",
       dataset: { tab: def.id },
-      text: t(def.key),
+      i18n: def.key,
       onclick: () => selectTab(def.id),
     }),
   );
@@ -740,33 +627,8 @@ window.addEventListener("assetty:select-tab", (ev) => {
   if (TAB_DEFS.some((t) => t.id === id)) selectTab(id);
 });
 
-// A ViewerScene is going away (Viewer tab dispose, Optimize pane teardown):
-// drop the inspector binding first so its token never keeps a disposed scene
-// alive. The event carries the scene; only the bound one detaches.
-window.addEventListener("assetty:scene-disposing", (ev) => {
-  const scene = (ev as CustomEvent).detail?.scene ?? null;
-  if (scene && inspectorDock.boundScene === scene) {
-    void inspectorDock.detach().then(() => syncInspectorChrome());
-  }
-});
-
-// The Viewer tab dispatches this after a model loads successfully (failed
-// and demo loads don't). A fresh load opens the inspector only when the
-// stored preference says so — or when a tab return is waiting for the scene.
-// (An already-open inspector, e.g. across a discard reload on the same
-// scene, simply stays bound and refreshes.)
-window.addEventListener("assetty:viewer-loaded", () => {
-  if (activeTab !== "viewer" || inspectorDock.isOpen) {
-    pendingReopen = false;
-    return;
-  }
-  const scene = app.viewer?.scene ?? null;
-  if (!scene) return;
-  if (pendingReopen || inspectorOpenPref()) {
-    pendingReopen = false;
-    void inspectorDock.show(scene).then(() => syncInspectorChrome());
-  }
-});
+// Inspector lifecycle hooks (scene-disposing / viewer-loaded) live in the
+// inspector controller; this module only routes tabs and DOM shell state.
 
 /* ---------------------------------------------------------------- status bar */
 
@@ -808,7 +670,6 @@ updateStatusBar();
 
 app.on("source", () => updateStatusBar());
 app.on("view", () => updateStatusBar());
-app.on("path", () => updateStatusBar());
 app.on("context", () => updateStatusBar());
 
 /* ------------------------------------------------------------------- boot */
@@ -863,7 +724,7 @@ window.addEventListener("keydown", (ev) => {
   }
   if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "i") {
     ev.preventDefault();
-    void toggleInspector();
+    void inspector.toggle();
   }
 });
 
@@ -884,8 +745,8 @@ void checkMeshoptAssets().then((missing) => {
 /** Debug hook: lets the host (and headless checks) inspect the live scene. */
 (window as unknown as Record<string, unknown>)["__assetty"] = {
   app,
-  toggleInspector,
-  inspectorDock,
+  toggleInspector: () => inspector.toggle(),
+  inspectorDock: inspector.dock,
   scene: () => app.viewer?.scene ?? null,
   textures: () => app.viewer?.textureDiagnostics() ?? [],
   environmentReady: () => app.viewer?.environmentReady ?? false,
@@ -894,9 +755,9 @@ void checkMeshoptAssets().then((missing) => {
   theme: () => themeMode(),
   toggleTheme,
   lang: () => lang(),
-  setLang: (next: "en" | "ru") => switchLanguage(next),
+  setLang: setLanguage,
   inspectorPref: () => inspectorOpenPref(),
-  inspectorWasOpenOnLeave: () => leftWithOpen,
+  inspectorWasOpenOnLeave: () => inspector.wasOpenOnLeave,
   settings: () => settingsToJson(),
   applySettingsText,
   saveSettings,

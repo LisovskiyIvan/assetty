@@ -2,19 +2,17 @@
  * Optimize tab: side-by-side / split-slider compare view (canvases, camera
  * sync, grip drag). Owns the ViewerScene pair and the compare-mode UI.
  */
-import { app } from "../../app";
+import { app, type CompareMode as AppCompareMode } from "../../app";
+export type { CompareMode } from "../../app";
 import { notify } from "../../notify";
 import { t } from "../../i18n";
-import { el, emptyState } from "../../ui";
+import { el, openHintState, setOpenHintMessage } from "../../ui";
 import { fieldHelpButton } from "../../optimizeForm";
 import { ViewerScene, linkCameras, type ModelExt } from "../../viewer";
 import type { OptimizeResult } from "../../types";
 import { errMessage } from "../../guards";
 
-/** Before/after view mode. "side" is the classic two canvases; "split"
- * stacks both scenes in one viewport with a draggable wipe divider (the
- * TOP canvas shows the result, clipped to the right of the divider). */
-export type CompareMode = "side" | "split";
+/** Before/after view mode is owned by App (`CompareMode` re-exported above). */
 
 export interface DualScenes {
   left: ViewerScene;
@@ -26,9 +24,9 @@ export interface DualApi {
   /** Result currently compared (null while no artifact exists). */
   setResult(res: OptimizeResult | null): void;
   hasResult(): boolean;
-  compareMode(): CompareMode;
+  compareMode(): AppCompareMode;
   splitPos(): number;
-  setCompareMode(mode: CompareMode): void;
+  setCompareMode(mode: AppCompareMode): void;
   /** Creates the left pane on first call (the right pane stays lazy until
    * the first split-view/result use); resumes afterwards. False on WebGL failure. */
   ensureScenes(): boolean;
@@ -61,16 +59,12 @@ export function createDualView(main: HTMLElement): DualApi {
   const leftPane = mkPane("opt.original", "pane-left");
   const rightPane = mkPane("opt.optimized", "pane-top");
 
-  /** Divider position in % (left = SOURCE, right = OPTIMIZED). Persists across
-   * renders of the same result; reset to 50% on every new result. */
-  let compareMode: CompareMode = "side";
-  let splitPos = 50;
-  let lastResult: OptimizeResult | null = null;
+  /** Compare mode/divider and the compared result are owned by App. */
 
   const sideBtn = el("button", {
     class: "small active",
-    text: t("opt.sideBySide"),
-    title: t("opt.sideTitle"),
+    i18n: "opt.sideBySide",
+    i18nTitle: "opt.sideTitle",
   });
   const splitBtn = el("button", {
     class: "small",
@@ -120,23 +114,16 @@ export function createDualView(main: HTMLElement): DualApi {
   // No bottom panel here: progress + report live in the right panel.
   main.append(toolbar, dual);
 
-  const openHint = emptyState(t("viewer.openHint"), {
-    label: t("common.open"),
-    onClick: () => void app.pickAndOpen(),
-  });
-  openHint.classList.add("overlay");
+  const openHint = openHintState(() => void app.pickAndOpen(), "viewer.openHint", true);
   openHint.hidden = true;
   main.append(openHint);
 
   /** "No source model" when a view exists without a source; else the Open hint. */
   function syncEmptyHint(): void {
-    const label = openHint.querySelector(".empty-state-text");
-    if (label) {
-      label.textContent =
-        !app.sourcePath && app.viewPath ? t("viewer.noSourceHint") : t("viewer.openHint");
-    }
-    const btn = openHint.querySelector("button");
-    if (btn) btn.textContent = t("common.open");
+    setOpenHintMessage(
+      openHint,
+      !app.sourcePath && app.viewPath ? "viewer.noSourceHint" : "viewer.openHint",
+    );
     if (!app.sourcePath) openHint.hidden = false;
   }
 
@@ -150,7 +137,7 @@ export function createDualView(main: HTMLElement): DualApi {
   /** Applies the divider position: the TOP canvas (result) is clipped so only
    * its right part shows; the BOTTOM canvas (source) shows through on the left. */
   function applySplit(): void {
-    const x = Math.max(0, Math.min(100, splitPos));
+    const x = Math.max(0, Math.min(100, app.compare.split));
     rightPane.wrap.style.clipPath = `inset(0 0 0 ${x}%)`;
     splitLine.style.left = `${x}%`;
     splitGrip.style.left = `${x}%`;
@@ -198,19 +185,19 @@ export function createDualView(main: HTMLElement): DualApi {
   /** Refreshes the toolbar + layout for the current mode/result state. Falls
    * back to side-by-side while there is no result to compare against. */
   function syncCompareUI(): void {
-    const split = compareMode === "split" && lastResult !== null;
+    const split = app.compare.mode === "split" && app.result !== null;
     dual.classList.toggle("split", split);
     sideBtn.classList.toggle("active", !split);
     splitBtn.classList.toggle("active", split);
     sideBtn.textContent = t("opt.sideBySide");
     sideBtn.title = t("opt.sideTitle");
     splitBtn.textContent = t("opt.splitSlider");
-    splitBtn.disabled = lastResult === null;
-    splitBtn.title = lastResult ? t("opt.splitWipeTitle") : t("opt.splitNeedResult");
+    splitBtn.disabled = app.result === null;
+    splitBtn.title = app.result ? t("opt.splitWipeTitle") : t("opt.splitNeedResult");
     splitHint.textContent = split ? t("opt.splitHint") : t("opt.syncHint");
     splitGrip.title = t("opt.splitDragTitle");
     splitGrip.setAttribute("aria-label", t("opt.splitSlider"));
-    splitGrip.setAttribute("aria-valuenow", String(Math.round(splitPos)));
+    splitGrip.setAttribute("aria-valuenow", String(Math.round(app.compare.split)));
     splitGrip.setAttribute("aria-disabled", split ? "false" : "true");
     splitChipLeft.textContent = t("opt.chipSource");
     splitChipRight.textContent = t("opt.chipOptimized");
@@ -223,12 +210,12 @@ export function createDualView(main: HTMLElement): DualApi {
     right?.forceResize();
   }
 
-  function setCompareMode(mode: CompareMode): void {
-    if (mode === "split" && lastResult === null) return;
+  function setCompareMode(mode: AppCompareMode): void {
+    if (mode === "split" && app.result === null) return;
     // Split view needs the result pane: create it on first activation and
     // keep it for the tab lifetime (disposeScenes drops it).
     if (mode === "split") ensureRight();
-    compareMode = mode;
+    app.compare.mode = mode;
     syncCompareUI();
   }
 
@@ -242,8 +229,8 @@ export function createDualView(main: HTMLElement): DualApi {
    * so these pointerdowns never reach the master camera. Arrow keys nudge the
    * divider without a pointer (Home/End jump to the edges). */
   function nudgeSplit(delta: number): void {
-    if (compareMode !== "split" || lastResult === null) return;
-    splitPos = Math.max(0, Math.min(100, splitPos + delta));
+    if (app.compare.mode !== "split" || app.result === null) return;
+    app.compare.split = Math.max(0, Math.min(100, app.compare.split + delta));
     applySplit();
   }
   splitGrip.addEventListener("keydown", (ev) => {
@@ -260,15 +247,15 @@ export function createDualView(main: HTMLElement): DualApi {
         break;
       case "Home":
         ev.preventDefault();
-        if (compareMode === "split" && lastResult !== null) {
-          splitPos = 0;
+        if (app.compare.mode === "split" && app.result !== null) {
+          app.compare.split = 0;
           applySplit();
         }
         break;
       case "End":
         ev.preventDefault();
-        if (compareMode === "split" && lastResult !== null) {
-          splitPos = 100;
+        if (app.compare.mode === "split" && app.result !== null) {
+          app.compare.split = 100;
           applySplit();
         }
         break;
@@ -277,7 +264,7 @@ export function createDualView(main: HTMLElement): DualApi {
   let splitDragging = false;
   let splitRect: DOMRect | null = null;
   splitGrip.addEventListener("pointerdown", (ev) => {
-    if (compareMode !== "split" || lastResult === null) return;
+    if (app.compare.mode !== "split" || app.result === null) return;
     splitDragging = true;
     // Cache the container rect once per drag: reading it on every pointermove
     // after a clip-path write forces a synchronous reflow each event.
@@ -294,7 +281,7 @@ export function createDualView(main: HTMLElement): DualApi {
     if (!splitDragging) return;
     const rect = splitRect ?? (splitRect = dual.getBoundingClientRect());
     if (rect.width <= 0) return;
-    splitPos = Math.max(0, Math.min(100, ((ev.clientX - rect.left) / rect.width) * 100));
+    app.compare.split = Math.max(0, Math.min(100, ((ev.clientX - rect.left) / rect.width) * 100));
     applySplit();
   });
   const endSplitDrag = (): void => {
@@ -307,11 +294,11 @@ export function createDualView(main: HTMLElement): DualApi {
   /** A fresh result enables the Split option and re-centers the divider. */
   function setResult(res: OptimizeResult | null): void {
     if (res) {
-      lastResult = res;
-      splitPos = 50;
+      app.result = res;
+      app.compare.split = 50;
     } else {
-      lastResult = null;
-      compareMode = "side";
+      app.result = null;
+      app.compare.mode = "side";
     }
     syncCompareUI();
   }
@@ -367,9 +354,9 @@ export function createDualView(main: HTMLElement): DualApi {
 
   return {
     setResult,
-    hasResult: () => lastResult !== null,
-    compareMode: () => compareMode,
-    splitPos: () => splitPos,
+    hasResult: () => app.result !== null,
+    compareMode: () => app.compare.mode,
+    splitPos: () => app.compare.split,
     setCompareMode,
     ensureScenes,
     scenes: () => (left ? { left, right } : null),

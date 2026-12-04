@@ -3,13 +3,21 @@ import { Bridge } from "./bridge";
 import { t } from "./i18n";
 import { toast } from "./ui";
 import { getRecentDirs, recordRecentDirFor } from "./settings";
-import type { Info } from "./types";
+import type { Info, OptimizeResult } from "./types";
+import type { LodsItem, PresetEntry } from "./bridge/types";
 import type { ViewerScene } from "./viewer";
 import { errMessage } from "./guards";
 
+/** Side-by-side vs. wipe compare; owned by App, rendered by the Optimize tab. */
+export type CompareMode = "side" | "split";
+
+export interface CompareState {
+  mode: CompareMode;
+  /** Divider position in percent (50 = centered). */
+  split: number;
+}
+
 export interface BusEvents {
-  /** legacy: optimize source changed (same payload as "source") */
-  path: { path: string };
   /** optimize source changed: Open…/⌘O or "Use as source" only */
   source: { path: string };
   /** viewed model changed: source open or "View result" */
@@ -26,15 +34,25 @@ export class App {
   viewPath: string | null = null;
   info: Info | null = null;
   viewer: ViewerScene | null = null;
-  private listeners = new Map<string, Set<(detail: unknown) => void>>();
 
-  /** Legacy alias for sourcePath (reads). Writes go through openSource(). */
-  get pathA(): string | null {
-    return this.sourcePath;
-  }
-  set pathA(v: string | null) {
-    this.sourcePath = v;
-  }
+  /* Single owner of the tab-visible result/selection state. Tabs render from
+   * these fields; no per-tab mirrors survive a reload or a language switch. */
+  /** Selected image index in the Textures tab (-1 = none). */
+  selectedTexture = -1;
+  /** Latest optimize/apply artifact (null after discard). */
+  result: OptimizeResult | null = null;
+  /** Numbers to keep in the report after a discard. */
+  report: OptimizeResult | null = null;
+  /** Latest LOD ladder (null before the first one). */
+  lods: LodsItem[] | null = null;
+  /** Compare mode + divider position shared with the Optimize dual view. */
+  compare: CompareState = { mode: "side", split: 50 };
+  /** Preset listing/selection (the only preset UI lives in Settings). */
+  presets: PresetEntry[] = [];
+  activePreset: string | null = null;
+  activePresetKind: PresetEntry["kind"] = "builtin";
+
+  private listeners = new Map<string, Set<(detail: unknown) => void>>();
 
   on<K extends keyof BusEvents>(event: K, cb: (detail: BusEvents[K]) => void): () => void {
     const set = this.listeners.get(event) ?? new Set();
@@ -100,7 +118,6 @@ export class App {
     }
     this.emit("source", { path });
     this.emit("view", { path });
-    this.emit("path", { path });
   }
 
   /** Load a result into the viewer WITHOUT touching the optimize source. */
@@ -119,12 +136,6 @@ export class App {
       // recent-dirs bookkeeping must never break an open
     }
     this.emit("source", { path });
-    this.emit("path", { path });
-  }
-
-  /** Legacy alias for openSource(). */
-  setPath(path: string): void {
-    this.openSource(path);
   }
 
   setInfo(info: Info | null): void {
