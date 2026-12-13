@@ -74,16 +74,11 @@ jobs:
             ~/.cache/zig
           key: zig-release-${{ matrix.target }}-${{ hashFiles('build.zig', 'build.zig.zon', 'vendor/**') }}
           restore-keys: zig-release-${{ matrix.target }}-
-      # dist from the frontend job; download-artifact stamps fresh mtimes, so
-      # build.zig's staleness check embeds it as-is (no bun needed here).
       - uses: actions/download-artifact@v8
         with:
           name: web-dist
           path: app/web/dist
-      # Artifact mtimes can predate checkout — build.zig's staleness check
-      # compares against dist/index.html, so keep it newest.
-      - run: touch app/web/dist/index.html
-      - run: zig build -Dtarget=${{ matrix.target }} -Dversion=${GITHUB_REF_NAME#v} -Drepo=${{ github.repository }} --summary all
+      - run: zig build -Dskip-frontend-build=true -Dtarget=${{ matrix.target }} -Dversion=${GITHUB_REF_NAME#v} -Drepo=${{ github.repository }} --summary all
       - name: Fetch WebView2 loader DLL (Windows)
         if: matrix.os == 'windows'
         shell: pwsh
@@ -119,7 +114,6 @@ jobs:
         with:
           name: web-dist
           path: app/web/dist
-      - run: touch app/web/dist/index.html
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
@@ -136,7 +130,7 @@ jobs:
             echo "::error::ASSETTY_UPDATE_SEED is not set — the manifest cannot be signed and the updater would refuse it"
             exit 1
           fi
-          zig build sign-manifest -- out/manifest.json
+          zig build -Dskip-frontend-build=true sign-manifest -- out/manifest.json
       - run: gh release create "$GITHUB_REF_NAME" --generate-notes out/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

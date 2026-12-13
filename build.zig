@@ -11,6 +11,7 @@ pub fn build(b: *std.Build) void {
     // WebKitGTK are dlopened at runtime, never linked at build time.
     const is_mac = target.result.os.tag == .macos;
     const want_app = b.option(bool, "app", "Build the desktop app shell alongside the CLI") orelse true;
+    const skip_frontend_build = b.option(bool, "skip-frontend-build", "Use the existing app/web/dist as-is: do not install frontend deps or rebuild the frontend") orelse false;
     // Plain `zig build` ships a fast binary; `-Doptimize=Debug` stays available.
     // Default .fast: measured ~25% faster optimize pipeline vs .safe on
     // DamagedHelmet/BoomBox (mobile preset), bit-identical outputs, 79/79 core
@@ -26,7 +27,7 @@ pub fn build(b: *std.Build) void {
     // A frontend failure does not panic out of configuration: it wires a
     // failing step so Zig reports the message through the normal build flow.
     if (want_app) {
-        ensureFrontend(b) catch |err| {
+        ensureFrontend(b, skip_frontend_build) catch |err| {
             const fail_step = std.Build.Step.Fail.create(
                 b,
                 b.fmt("assetty: frontend build failed ({s}); run `bun install && bun run build` in app/web", .{@errorName(err)}),
@@ -370,8 +371,10 @@ pub fn build(b: *std.Build) void {
 /// already present but no JS runtime, the existing dist is embedded with a
 /// warning; a missing dist or a failed build returns
 /// `error.FrontendBuildFailed` (the caller surfaces it as a failing build step)
-/// after printing the collected child output.
-fn ensureFrontend(b: *std.Build) !void {
+/// after printing the collected child output. `skip_frontend_build` (CI,
+/// where the frontend job already built the dist) skips install and build
+/// entirely and fails when no dist was provided.
+fn ensureFrontend(b: *std.Build, skip_frontend_build: bool) !void {
     const io = b.graph.io;
     const gpa = b.allocator;
     const web_rel = "app/web";
@@ -382,6 +385,15 @@ fn ensureFrontend(b: *std.Build) !void {
         const st = std.Io.Dir.cwd().statFile(io, web_rel ++ "/dist/index.html", .{}) catch break :blk null;
         break :blk st.mtime.nanoseconds;
     };
+
+    if (skip_frontend_build) {
+        if (dist_mtime == null) {
+            std.debug.print("assetty: -Dskip-frontend-build=true but app/web/dist/index.html is missing — provide a prebuilt dist (e.g. the CI frontend artifact) or omit the flag to build the frontend\n", .{});
+            return error.FrontendBuildFailed;
+        }
+        std.debug.print("assetty: -Dskip-frontend-build=true — using existing app/web/dist\n", .{});
+        return;
+    }
 
     std.debug.print("assetty: building app/web frontend ...\n", .{});
     const Toolchain = struct { build: []const []const u8, install: []const []const u8 };
