@@ -229,6 +229,17 @@ export function resizeEngineCanvas(canvas: HTMLCanvasElement): void {
   const width = Math.floor(rect.width / scale);
   const height = Math.floor(rect.height / scale);
   if (width <= 0 || height <= 0 || !masterCanvas) return;
+  // Child backing was only ever sized by Babylon's per-frame view step
+  // (registerView copies the initial master size into it). If the first
+  // frames ran before the window got its real allocation, the loop settles
+  // with the child still at the initial size while this function has
+  // already resized the master. Size the child here too — this is the
+  // choke point for every resize path (RO, window resize, resume,
+  // forceResize after load). Mismatch-guarded: idempotent when correct.
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
   if (masterCanvas.width !== width || masterCanvas.height !== height) {
     eng.setSize(width, height);
   }
