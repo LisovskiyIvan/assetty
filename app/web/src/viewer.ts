@@ -24,6 +24,10 @@ import type { BaseTexture } from "@babylonjs/core/Materials/Textures/baseTexture
 // decode either way. Meshopt is also registered via meshopt.ts (duplicate
 // side-effect imports are deduped and keep this module self-sufficient).
 import "@babylonjs/loaders/glTF/glTFFileLoader";
+// Babylon 9.15+ no longer registers the glTF 2.0 loader factory from the
+// SceneLoader plugin alone; without this call _getLoader throws
+// "Unsupported version: 2.0" for every real GLB.
+import { RegisterGLTF2Loader } from "@babylonjs/loaders/glTF/2.0/glTFLoader.pure";
 import "@babylonjs/loaders/glTF/2.0/Extensions/EXT_meshopt_compression";
 import "@babylonjs/loaders/glTF/2.0/Extensions/EXT_mesh_gpu_instancing";
 import "@babylonjs/loaders/glTF/2.0/Extensions/EXT_texture_webp";
@@ -49,6 +53,8 @@ import {
   sharedEnvironmentUrl,
   type SceneViewHandle,
 } from "./sceneWorkspace";
+
+RegisterGLTF2Loader();
 
 /** glTF container extension the viewer feeds to Babylon's SceneLoader. */
 export type ModelExt = ".glb" | ".gltf";
@@ -279,6 +285,13 @@ export class ViewerScene {
   /** Called by the shared engine loop after this view's scene rendered. */
   private onFrame = (): void => {
     if (this.disposed) return;
+    // Inspector edits (visibility/material/transform) and running animations
+    // change the picture without firing the wake hooks above, so while either
+    // holds the burst stays armed instead of settling to a stop.
+    if (this.inspectorOpen || this.hasActiveAnimation()) {
+      this.settleLeft = Math.max(this.settleLeft, ViewerScene.SETTLE_FRAMES);
+      return;
+    }
     if (this.settleLeft > 0 && --this.settleLeft === 0) {
       this.running = false;
       disableView(this.canvas);
@@ -290,6 +303,29 @@ export class ViewerScene {
   private settleLeft = 0;
   /** Burst length re-armed by every dirty signal. */
   private static readonly SETTLE_FRAMES = 8;
+  /** True while the Babylon Inspector is docked on this scene (shell-wired). */
+  private inspectorOpen = false;
+
+  /**
+   * Babylon 9.38: `scene.animatables` is the live list of active animatables
+   * (AnimationGroup.play() and scene.beginAnimation() both land here; there
+   * is no getActiveAnimationGroups()). Paused ones do not advance, so exclude
+   * them — a paused animation must not keep the loop burning GPU.
+   */
+  private hasActiveAnimation(): boolean {
+    return this.scene.animatables.some((a) => !a.paused);
+  }
+
+  /**
+   * Marks the inspector docked/undocked on this scene. Opening immediately
+   * re-arms rendering (the loop may already have settled to a stop); while
+   * open, onFrame never settles, so inspector edits paint without needing a
+   * pointer/wheel wake over the canvas.
+   */
+  setInspectorOpen(open: boolean): void {
+    this.inspectorOpen = open;
+    if (open) this.requestRender();
+  }
 
   /**
    * Schedules `frames` of rendering, starting the loop if it stopped. The

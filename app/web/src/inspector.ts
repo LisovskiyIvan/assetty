@@ -144,6 +144,12 @@ export function createInspectorController(opts: {
   getScene: () => Scene | null;
   isViewerActive: () => boolean;
   showViewer: () => void;
+  /**
+   * Notified from syncChrome (the single choke point for toggle/show/hide/
+   * detach/leave-viewer/auto-open transitions) so the shell can keep the
+   * bound scene's render loop running while edits land.
+   */
+  onInspectorOpenChange?: (open: boolean) => void;
 }): InspectorController {
   const dock = createInspectorDock(() => syncChrome());
   /** The inspector was open when the user left the Viewer tab (session-only). */
@@ -162,6 +168,7 @@ export function createInspectorController(opts: {
     const open = dock.isOpen;
     button.classList.toggle("active", open);
     opts.root.classList.toggle("inspector-open", open);
+    opts.onInspectorOpenChange?.(open);
   }
 
   async function toggle(): Promise<void> {

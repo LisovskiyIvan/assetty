@@ -22,7 +22,7 @@ pub fn build(b: *std.Build) void {
     // info for profiling release builds.
     const strip = b.option(bool, "strip", "Strip debug info from the binary") orelse (optimize != .debug);
 
-    // One-command build: refresh app/web/dist before distAssets() embeds it.
+    // One-command build: always rebuild app/web/dist before distAssets() embeds it.
     // A frontend failure does not panic out of configuration: it wires a
     // failing step so Zig reports the message through the normal build flow.
     if (want_app) {
@@ -363,54 +363,25 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-/// Runs `bun run build` in app/web when dist is missing or older than the
-/// frontend sources, so `zig build` alone always embeds a fresh webview UI.
-/// npm is tried as a fallback. A stale-but-present dist is tolerated with a
-/// warning (e.g. no JS runtime installed); a missing dist or a failed build
-/// returns `error.FrontendBuildFailed` (the caller surfaces it as a failing
-/// build step) after printing the collected child output.
+/// Always runs `bun run build` in app/web on every invocation that includes
+/// the app, so `zig build` can never embed a stale webview UI. npm is tried as
+/// a fallback. With a dist already present but no JS runtime, the existing
+/// dist is embedded with a warning; a missing dist or a failed build returns
+/// `error.FrontendBuildFailed` (the caller surfaces it as a failing build step)
+/// after printing the collected child output.
 fn ensureFrontend(b: *std.Build) !void {
     const io = b.graph.io;
     const gpa = b.allocator;
     const web_rel = "app/web";
-    const dist_index = web_rel ++ "/dist/index.html";
 
+    // Only used to decide whether the no-runtime warning is safe: an existing
+    // dist can still be embedded, a missing one cannot.
     const dist_mtime: ?i128 = blk: {
-        const st = std.Io.Dir.cwd().statFile(io, dist_index, .{}) catch break :blk null;
+        const st = std.Io.Dir.cwd().statFile(io, web_rel ++ "/dist/index.html", .{}) catch break :blk null;
         break :blk st.mtime.nanoseconds;
     };
 
-    var stale = dist_mtime == null;
-    if (!stale) {
-        const limit = dist_mtime.?;
-        var web_dir = std.Io.Dir.cwd().openDir(io, web_rel, .{ .iterate = true }) catch |err| {
-            std.debug.print("assetty: cannot open app/web: {s}\n", .{@errorName(err)});
-            return error.FrontendBuildFailed;
-        };
-        defer web_dir.close(io);
-        var walker = try web_dir.walk(gpa);
-        defer walker.deinit();
-        while (walker.next(io) catch null) |entry| {
-            // Third-party tree and the build output itself never trigger a
-            // rebuild; `leave` skips descending into them.
-            if (entry.kind == .directory and
-                (std.mem.eql(u8, entry.basename, "node_modules") or
-                    std.mem.eql(u8, entry.basename, "dist")))
-            {
-                walker.leave(io);
-                continue;
-            }
-            if (entry.kind != .file) continue;
-            const st = entry.dir.statFile(io, entry.basename, .{}) catch continue;
-            if (st.mtime.nanoseconds > limit) {
-                stale = true;
-                break;
-            }
-        }
-    }
-    if (!stale) return;
-
-    std.debug.print("assetty: frontend out of date, building app/web ...\n", .{});
+    std.debug.print("assetty: building app/web frontend ...\n", .{});
     const toolchains = [_][]const []const u8{
         &.{ "bun", "run", "build" },
         &.{ "npm", "run", "build" },

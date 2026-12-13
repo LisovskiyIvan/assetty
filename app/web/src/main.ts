@@ -420,6 +420,9 @@ const inspector = createInspectorController({
   getScene: () => primaryScene() ?? app.viewer?.scene ?? null,
   isViewerActive: () => activeTab === "viewer",
   showViewer: () => selectTab("viewer"),
+  // The inspector is only ever bound to the primary Viewer scene (app.viewer);
+  // the Optimize preview ViewerScenes keep their on-demand settle behavior.
+  onInspectorOpenChange: (open) => app.viewer?.setInspectorOpen(open),
 });
 const inspectorBtn = inspector.button;
 
@@ -656,7 +659,8 @@ const updateStatusBar = (): void => {
     set(status.textures, fmtCompact(s.textures));
   }
   const info = app.info;
-  set(status.vram, info ? fmtBytes(info.vram.total_est) : "—");
+  const modelInfo = viewer?.hasModel && app.viewPath && info?.file === app.viewPath ? info : null;
+  set(status.vram, modelInfo ? fmtBytes(modelInfo.vram.total_est) : "—");
   set(status.disk, info ? fmtBytes(info.disk.total) : "—");
 };
 
