@@ -26,6 +26,15 @@ pub fn build(b: *std.Build) void {
     // One-command build: always rebuild app/web/dist before distAssets() embeds it.
     // A frontend failure does not panic out of configuration: it wires a
     // failing step so Zig reports the message through the normal build flow.
+    if (want_app and !skip_frontend_build) {
+        // ensureFrontend is a configure-time subprocess: when nothing the
+        // configuration depends on changed, the build runner replays the
+        // cached configuration and build() never runs, so editing frontend
+        // sources would silently embed a stale dist. Registering the
+        // sources as configure dependencies forces a reconfigure (and thus
+        // a frontend rebuild) exactly when they change.
+        dependOnFrontendSources(b);
+    }
     if (want_app) {
         ensureFrontend(b, skip_frontend_build) catch |err| {
             const fail_step = std.Build.Step.Fail.create(
@@ -364,8 +373,52 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-/// Always runs `bun run build` in app/web on every invocation that includes
-/// the app, so `zig build` can never embed a stale webview UI. When
+/// Registers every frontend source Vite reads (app/web/src/**, public/**,
+/// index.html, vite.config.ts, package.json, bun.lock) as a configure
+/// dependency, so any content change — or a file created, deleted, or
+/// renamed in any watched directory — invalidates the cached configuration
+/// and the next `zig build` re-runs build(), including ensureFrontend.
+/// Unchanged sources cost one content hash per file in the build runner.
+fn dependOnFrontendSources(b: *std.Build) void {
+    const web_rel = "app/web";
+    for ([_][]const u8{ "index.html", "vite.config.ts", "package.json", "bun.lock" }) |name| {
+        b.dependOnFileContents(b.path(b.fmt("{s}/{s}", .{ web_rel, name })));
+    }
+    dependOnFrontendTree(b, web_rel ++ "/src");
+    dependOnFrontendTree(b, web_rel ++ "/public");
+}
+
+fn dependOnFrontendTree(b: *std.Build, root_rel: []const u8) void {
+    // Not recursive in the build runner, so every directory gets its own
+    // registration: creating a directory is caught by its parent, creating
+    // a file inside it by this directory's own registration.
+    b.dependOnDirectoryContents(b.path(root_rel));
+    const io = b.graph.io;
+    const gpa = b.allocator;
+    const dir = std.Io.Dir.cwd().openDir(io, root_rel, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var walker = dir.walk(gpa) catch return;
+    defer walker.deinit();
+    while (walker.next(io) catch null) |entry| {
+        // Forward slashes everywhere, as in distAssets: on a Windows host
+        // the walker yields backslash-separated paths.
+        const rel = gpa.dupe(u8, entry.path) catch continue;
+        for (rel) |*ch| {
+            if (ch.* == '\\') ch.* = '/';
+        }
+        const full = b.fmt("{s}/{s}", .{ root_rel, rel });
+        switch (entry.kind) {
+            .directory => b.dependOnDirectoryContents(b.path(full)),
+            .file => b.dependOnFileContents(b.path(full)),
+            else => {},
+        }
+    }
+}
+
+/// Runs `bun run build` in app/web whenever the configuration is (re)built
+/// — i.e. on a cache miss, which dependOnFrontendSources forces when any
+/// frontend source changed — so `zig build` can never embed a stale
+/// webview UI. When
 /// `node_modules/vite` is missing (fresh checkout/CI), the toolchain's
 /// install command runs first. npm is tried as a fallback. With a dist
 /// already present but no JS runtime, the existing dist is embedded with a
