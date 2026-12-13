@@ -66,6 +66,7 @@ export function mountViewer(): TabHandle {
     const stale = (): boolean => seq !== viewSeq;
     const v = viewer;
     if (!v) return;
+    shapeToolbar.hidden = true;
     label.textContent = path;
     showLoading(true, t("viewer.loadingPath", { path }));
     try {
@@ -133,6 +134,7 @@ export function mountViewer(): TabHandle {
             void loadPath(pendingPath);
           } else if (!app.bridge.live) {
             viewer.loadDemo();
+            shapeToolbar.hidden = true;
             label.textContent = t("viewer.demoScene");
           } else {
             openHint.hidden = false;

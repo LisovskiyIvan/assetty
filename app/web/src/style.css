@@ -2116,7 +2116,7 @@ tr.skipped td {
 /* --- viewer texture session shape toolbar --- */
 .viewer-shape-toolbar {
   position: absolute;
-  top: 12px;
+  top: 40px;
   left: 12px;
   display: flex;
   gap: 4px;
@@ -2125,6 +2125,10 @@ tr.skipped td {
   border-radius: 6px;
   border: 1px solid var(--border);
   z-index: 10;
+}
+
+.viewer-shape-toolbar[hidden] {
+  display: none;
 }
 
 .viewer-shape-toolbar button {
