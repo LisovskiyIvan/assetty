@@ -29,7 +29,7 @@ pub fn build(b: *std.Build) void {
         ensureFrontend(b) catch |err| {
             const fail_step = std.Build.Step.Fail.create(
                 b,
-                b.fmt("assetty: frontend build failed ({s}); run `bun run build` in app/web", .{@errorName(err)}),
+                b.fmt("assetty: frontend build failed ({s}); run `bun install && bun run build` in app/web", .{@errorName(err)}),
             );
             b.getInstallStep().dependOn(&fail_step.step);
         };
@@ -364,9 +364,11 @@ pub fn build(b: *std.Build) void {
 }
 
 /// Always runs `bun run build` in app/web on every invocation that includes
-/// the app, so `zig build` can never embed a stale webview UI. npm is tried as
-/// a fallback. With a dist already present but no JS runtime, the existing
-/// dist is embedded with a warning; a missing dist or a failed build returns
+/// the app, so `zig build` can never embed a stale webview UI. When
+/// `node_modules/vite` is missing (fresh checkout/CI), the toolchain's
+/// install command runs first. npm is tried as a fallback. With a dist
+/// already present but no JS runtime, the existing dist is embedded with a
+/// warning; a missing dist or a failed build returns
 /// `error.FrontendBuildFailed` (the caller surfaces it as a failing build step)
 /// after printing the collected child output.
 fn ensureFrontend(b: *std.Build) !void {
@@ -382,13 +384,30 @@ fn ensureFrontend(b: *std.Build) !void {
     };
 
     std.debug.print("assetty: building app/web frontend ...\n", .{});
-    const toolchains = [_][]const []const u8{
-        &.{ "bun", "run", "build" },
-        &.{ "npm", "run", "build" },
+    const Toolchain = struct { build: []const []const u8, install: []const []const u8 };
+    const toolchains = [_]Toolchain{
+        .{ .build = &.{ "bun", "run", "build" }, .install = &.{ "bun", "install" } },
+        // `--no-package-lock`: never create/update package-lock.json noise.
+        .{ .build = &.{ "npm", "run", "build" }, .install = &.{ "npm", "install", "--no-package-lock" } },
     };
     var result: ?std.process.RunResult = null;
-    for (toolchains) |argv| {
-        result = std.process.run(gpa, io, .{ .argv = argv, .cwd = .{ .path = web_rel } }) catch continue;
+    for (toolchains) |toolchain| {
+        // Fresh checkout/CI has no node_modules: install with this
+        // toolchain before building. A failed install skips to the next
+        // toolchain instead of building with deps missing.
+        const vite_installed: bool = blk: {
+            _ = std.Io.Dir.cwd().statFile(io, web_rel ++ "/node_modules/vite", .{}) catch break :blk false;
+            break :blk true;
+        };
+        if (!vite_installed) {
+            std.debug.print("assetty: app/web/node_modules/vite missing — installing frontend dependencies ...\n", .{});
+            const install_res = std.process.run(gpa, io, .{ .argv = toolchain.install, .cwd = .{ .path = web_rel } }) catch continue;
+            if (install_res.term != .exited or install_res.term.exited != 0) {
+                std.debug.print("{s}{s}", .{ install_res.stdout, install_res.stderr });
+                continue;
+            }
+        }
+        result = std.process.run(gpa, io, .{ .argv = toolchain.build, .cwd = .{ .path = web_rel } }) catch continue;
         break;
     }
 
@@ -400,7 +419,7 @@ fn ensureFrontend(b: *std.Build) !void {
     } else if (dist_mtime != null) {
         std.debug.print("assetty: bun/npm not found — embedding possibly stale app/web/dist\n", .{});
     } else {
-        std.debug.print("assetty: app/web/dist missing and neither bun nor npm found — install bun (https://bun.sh) and run `bun install` in app/web\n", .{});
+        std.debug.print("assetty: app/web/dist missing and neither bun nor npm found — install bun (https://bun.sh) and run `bun install && bun run build` in app/web\n", .{});
         return error.FrontendBuildFailed;
     }
 }
