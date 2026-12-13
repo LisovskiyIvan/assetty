@@ -20,7 +20,13 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
-      - run: bun install
+      - uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ hashFiles('app/web/bun.lock') }}
+          restore-keys: |
+            bun-
+      - run: bun install --frozen-lockfile
         working-directory: app/web
       # FluentUI (inspector peers) bloats the rollup graph — bigger heap.
       - run: bun run build
@@ -62,18 +68,16 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
+      # Single cache layer: setup-zig redirects the local cache into the
+      # global one ($GITHUB_WORKSPACE/.zig-cache), so a manual
+      # actions/cache of ~/.cache/zig was dead weight. Its key is scoped
+      # by job id (`build`) + target below; caches saved from main by
+      # cache-warm.yml are visible to tag runs, so releases start warm.
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      # Vendor C++ (basisu dominates compile time) only changes when vendor/
-      # or build.zig change; warm caches cut the zig step to minutes.
-      - uses: actions/cache@v6
-        with:
-          path: |
-            .zig-cache
-            ~/.cache/zig
-          key: zig-release-${{ matrix.target }}-${{ hashFiles('build.zig', 'build.zig.zon', 'vendor/**') }}
-          restore-keys: zig-release-${{ matrix.target }}-
+          cache-key: ${{ matrix.target }}
+          cache-size-limit: 4096
       - uses: actions/download-artifact@v8
         with:
           name: web-dist
@@ -108,16 +112,15 @@ jobs:
           pattern: assetty-*
           path: out
           merge-multiple: true
-      # The signing step runs through the build system, which wants the web
-      # dist to be present; take the artifact the frontend job built.
-      - uses: actions/download-artifact@v8
-        with:
-          name: web-dist
-          path: app/web/dist
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
       - run: python3 tools/manifest.py "${GITHUB_REF_NAME#v}" out
+      # Compile the tiny signing tool directly instead of via
+      # `zig build sign-manifest`: the build system would require the web
+      # dist to be present even though signing only needs
+      # core/src/update_key.zig (see build.zig's release-key helper).
+      - run: zig build-exe --dep update_key -Mroot=tools/release_key.zig -Mupdate_key=core/src/update_key.zig -femit-bin=release_key
       # Sign the manifest with the release key: the app only trusts a
       # manifest whose detached signature verifies against the public key
       # compiled into it. The seed lives in the ASSETTY_UPDATE_SEED secret
@@ -130,7 +133,7 @@ jobs:
             echo "::error::ASSETTY_UPDATE_SEED is not set — the manifest cannot be signed and the updater would refuse it"
             exit 1
           fi
-          zig build -Dskip-frontend-build=true sign-manifest -- out/manifest.json
+          ./release_key sign out/manifest.json
       - run: gh release create "$GITHUB_REF_NAME" --generate-notes out/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

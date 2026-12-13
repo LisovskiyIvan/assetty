@@ -1,0 +1,103 @@
+name: cache-warm
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'build.zig'
+      - 'build.zig.zon'
+      - 'vendor/**'
+      - 'core/**'
+      - 'app/**'
+      - 'cli/**'
+      - '.github/workflows/cache-warm.yml'
+
+# A cancelled run may skip the setup-zig cache post-save, so never cancel
+# an in-progress warm run: finishing (and saving the cache) matters more
+# than starting the next warm run promptly.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+jobs:
+  # Mirror of the release workflow's frontend job: the web dist is
+  # platform-independent, build it once and hand it to the build matrix.
+  frontend:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ hashFiles('app/web/bun.lock') }}
+          restore-keys: |
+            bun-
+      - run: bun install --frozen-lockfile
+        working-directory: app/web
+      # FluentUI (inspector peers) bloats the rollup graph — bigger heap.
+      - run: bun run build
+        working-directory: app/web
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
+      - uses: actions/upload-artifact@v7
+        with:
+          name: web-dist
+          path: app/web/dist
+          if-no-files-found: error
+
+  # The job id must stay `build`: mlugg/setup-zig keys its cache by job id,
+  # and GitHub caches saved from the default branch (main) are visible to
+  # tag runs — that is what lets a later release restore this warm cache.
+  # The binaries built here are thrown away; only the cache post-save in
+  # setup-zig matters (hence no WebView2 fetch/smoke steps like release).
+  build:
+    needs: frontend
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-macos.12.0
+            os: macos
+            arch: arm64
+            ext: zip
+          - runner: windows-latest
+            target: x86_64-windows-gnu
+            os: windows
+            arch: x64
+            ext: zip
+          - runner: ubuntu-22.04
+            target: x86_64-linux-gnu
+            os: linux
+            arch: x64
+            ext: tar.gz
+          - runner: ubuntu-22.04
+            target: aarch64-linux-gnu
+            os: linux
+            arch: arm64
+            ext: tar.gz
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+          cache-key: ${{ matrix.target }}
+          cache-size-limit: 4096
+      - uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+          path: app/web/dist
+      # -Dversion: build.zig embeds it as a plain string into config.zig
+      # (no semver parsing at build time), so 0.0.0 is accepted as-is.
+      - run: zig build -Dskip-frontend-build=true -Dtarget=${{ matrix.target }} -Dversion=0.0.0 -Drepo=${{ github.repository }} --summary all
