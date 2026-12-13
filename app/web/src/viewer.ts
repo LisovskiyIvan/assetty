@@ -39,6 +39,12 @@ import "@babylonjs/loaders/glTF/2.0/Extensions/KHR_materials_unlit";
 import "@babylonjs/loaders/glTF/2.0/Extensions/KHR_materials_emissive_strength";
 import "@babylonjs/loaders/glTF/2.0/Extensions/KHR_materials_pbrSpecularGlossiness";
 import "@babylonjs/loaders/glTF/2.0/Extensions/KHR_lights_punctual";
+// Side-effect registration the glTF loader/picking rely on (Mesh._instancedMeshFactory
+// for EXT_mesh_gpu_instancing, Scene.createPickingRay for pointer picks): the pure
+// modules .pure don't register; nobody value-imports these wrappers, and the
+// production bundler tree-shakes side-effect-only imports not listed here.
+import "@babylonjs/core/Meshes/instancedMesh";
+import "@babylonjs/core/Culling/ray";
 import { b64ToBytes } from "./bridge";
 import { t } from "./i18n";
 import { notify } from "./notify";
@@ -383,6 +389,13 @@ export class ViewerScene {
       this.frameAll();
       this.forceResize();
       this.scheduleTextureAudit();
+      // Restart the shared loop (the tab-switch pause/resume path): a modal
+      // file dialog occluding the window can drop the pending RAF instead of
+      // deferring it, leaving the loop registered but never firing. pause()
+      // unregisters via disableView/stopLoop, resume() re-registers; both
+      // no-op when disposed. The finally below restores the 30-frame burst.
+      this.pause();
+      this.resume();
     } finally {
       // A throw must not leave the spinner + dark pane stuck on.
       this.onProgress?.(null);
