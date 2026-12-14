@@ -1694,14 +1694,14 @@ fn updCheckStaged(a: std.mem.Allocator, io: std.Io, staged: []const u8, version:
     if (std.mem.indexOf(u8, said, comparableVersion(version)) == null) return error.WrongVersion;
 }
 
-extern "kernel32" fn updMoveFileExW(from: [*:0]const u16, to: [*:0]const u16, flags: u32) callconv(.winapi) i32;
+extern "kernel32" fn MoveFileExW(from: [*:0]const u16, to: [*:0]const u16, flags: u32) callconv(.winapi) i32;
 
 fn updMoveFile(a: std.mem.Allocator, from: []const u8, to: []const u8) !void {
     const f = try std.unicode.utf8ToUtf16LeAllocZ(a, from);
     defer a.free(f);
     const t = try std.unicode.utf8ToUtf16LeAllocZ(a, to);
     defer a.free(t);
-    if (updMoveFileExW(f, t, 1) == 0) return error.FileBusy; // MOVEFILE_REPLACE_EXISTING
+    if (MoveFileExW(f, t, 1) == 0) return error.FileBusy; // MOVEFILE_REPLACE_EXISTING
 }
 
 /// Copy the staged program beside `exe`, then rename over it. On Windows
