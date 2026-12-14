@@ -71,8 +71,7 @@ jobs:
       # Single cache layer: setup-zig redirects the local cache into the
       # global one ($GITHUB_WORKSPACE/.zig-cache), so a manual
       # actions/cache of ~/.cache/zig was dead weight. Its key is scoped
-      # by job id (`build`) + target below; caches saved from main by
-      # cache-warm.yml are visible to tag runs, so releases start warm.
+      # by job id (`build`) + target below.
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
