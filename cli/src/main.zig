@@ -1645,8 +1645,13 @@ fn updShaMatches(io: std.Io, path: []const u8, want_hex: []const u8) bool {
     const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return false;
     defer file.close(io);
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    // The reader's internal buffer and the read target must NOT alias:
+    // readSliceShort memcpy's out of the reader buffer, so a shared array
+    // overlaps itself after the first block and silently corrupts the hash
+    // (in ReleaseFast the @memcpy alias panic is compiled out).
+    var rbuf: [64 * 1024]u8 = undefined;
     var buf: [64 * 1024]u8 = undefined;
-    var reader = file.reader(io, &buf);
+    var reader = file.reader(io, &rbuf);
     while (true) {
         const n = reader.interface.readSliceShort(&buf) catch return false;
         if (n == 0) break;
