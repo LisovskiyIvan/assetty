@@ -104,12 +104,29 @@ assetty help
 assetty info <file.glb|gltf> [--json]
 assetty textures <file.glb|gltf> [--encode N] [--json]
 assetty optimize <file.glb|gltf> --preset <name|path.zon> [-o out.glb] [--report r.json] [--strip-animations]
+assetty optimize <file.glb|gltf> --textures etc1s --quality 128 --max-size 1024 --quantize --meshopt -o out.glb
+assetty update [--check] [--json] [--feed <url|path>]
 assetty --version
 ```
 
 - `info` — triangles, vertices, draw calls, VRAM estimate (mip-chain aware), disk split, per-image table.
-- `textures` — per-image texture report; `--encode N` dry-run-encodes image N to KTX2 (writes before/after PNGs into `.zig-cache/assetty-app/`).
+- `textures` — per-image texture report; `--encode N` dry-run-encodes image N to KTX2 and prints before/after sizes + PSNR (default ETC1S q128; writes no files).
 - `optimize` — runs the pipeline. `--strip-animations` drops all animation tracks on top of any preset. Exit codes: `0` ok, `2` error.
+- `update` — checks GitHub releases for a newer version. The feed is the signed `manifest.json` + detached Ed25519 signature (verified against the public key baked into the binary before anything is believed) plus per-platform archives with sha256 in the manifest. `--check` (or positional `check`) only reports (`--json` for scripts: `current/latest/available/asset/download_url/notes_url/mode/installed`), exit `0` whether up to date or an update is available. Bare `assetty update` additionally downloads this platform's archive to a cache staging dir (`$ASSETTY_CACHE_DIR`, else `$XDG_CACHE_HOME`/`~/.cache` assetty dir), verifies the sha256, unpacks it (hardened: no absolute/`..` members, no symlinks), checks the staged binary reports the announced version, and only then swaps it over the running executable — failures leave the current binary untouched. `--feed <url|path>` overrides the feed (a local `file://` dir works for staging, but the signature must still verify with the baked key). The desktop app's Settings-tab updater shares the same feed contract.
+
+**Step flags** (gltfpack-style) are the primary interface; `--preset` is optional. Flags-only runs *exactly the steps you named* (struct defaults + your knobs, canonical order `prune → dedup → weld → join → textures → animops → quantize → simplify → compress`, report preset name `flags`, target `desktop` unless `--target` given). Combined with `--preset`, flags patch the matching step's fields, insert missing steps at their canonical position, and `--no-<step>` removes a step. A bare `--target <mobile|desktop|web>` with no other flags selects that platform's built-in preset. Knobs imply their step (`--quality` ⇒ `--textures`, `--position-bits` ⇒ `--quantize`, …); every knob accepts `--knob value` and `--knob=value`, booleans also `--no-knob` and `=true/false`. Unknown flags and bad values are exit `2` (no silent ignoring). `--strip-animations` ensures a prune step exists instead of silently no-oping on presets without one.
+
+| flag | step.knob |
+|---|---|
+| `--prune` / `--no-prune`, `--dedup` / `--no-dedup`, `--join` / `--no-join`, `--quantize` / `--no-quantize`, `--animops` / `--no-animops`, `--compress` / `--meshopt` (`--no-…` to remove) | enable/remove step |
+| `--weld[=TOL]`, `--simplify[=RATIO]`, `--textures[=FORMAT]` | enable step with optional value; a following numeric/format word is consumed, otherwise defaults apply |
+| `--target mobile\|desktop\|web` | preset target (drives `auto` texture format) |
+| `--quality N`, `--max-size N` (`--texture-size`), `--rdo F` (`--rdo-lambda`), `--mips`/`--no-mips`, `--normal-renormalize`, `--supercompression none\|zstd`, `--zstd`, `--reencode-ktx2`, `--apply-rules`, `--skip-texture name` / `--skip-texture #INDEX` (repeatable) | `textures.*` |
+| `--position-bits N`, `--uv-bits N`, `--normal-oct`/`--no-normal-oct`, `--meshopt-compression`/`--no-meshopt-compression` | `quantize.*` (note: `--meshopt` alone is the separate `compress` step) |
+| `--simplify-ratio F`, `--simplify-error F`, `--simplify-aggressive` (`--aggressive`), `--lock-borders`/`--no-lock-borders`, `--simplify-attributes`, `--weight-normal F`, `--weight-uv F` | `simplify.*` |
+| `--prune-unused-nodes/materials/textures` (+ `--no-…`), `--weld-tolerance F`, `--dedup-accessors/meshes/materials` (+ `--no-…`), `--anim-epsilon F`, `--remove-constant-tracks`/`--keep-constant-tracks` | `prune/weld/dedup/animops.*` |
+
+Texture *rules* and multi-field per-image overrides still need a `.zon`/`.json` preset (`--preset`); flags cover everything else, including the common `--skip-texture`.
 
 A step that ran but failed (the textures could not be encoded, for example) does not abort the run: the file is still written, and the geometry work is not lost. Such a step is printed as `[textures] FAILED — <reason>` on stdout, a warning goes to stderr, and the JSON report carries `"failed": true` on that step. The exit code stays `0` — the run itself succeeded — so scripts that watch the exit code are not broken by it.
 

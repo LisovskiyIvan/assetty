@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const core = @import("core");
 const config = @import("config");
 
@@ -11,8 +12,18 @@ const usage =
     \\  assetty info <file.glb|gltf> [--json]
     \\  assetty textures <file.glb|gltf> [--encode N] [--json]
     \\  assetty presets
+    \\  assetty update [--check] [--json] [--feed <url|path>]
+    \\      check GitHub releases for a newer version; without --check also download it, verify the signed manifest + archive sha256, and replace this binary
     \\  assetty optimize <file.glb|gltf> --preset <name|path.zon|path.json> [-o <out.glb>] [--report <r.json>] [--strip-animations]
     \\  assetty optimize <a.glb|gltf> <b.glb|gltf> ... --preset <name|path.zon|path.json> [--out-dir <dir>] [--report <r.json>] [--strip-animations]
+    \\  assetty optimize <file.glb|gltf> [step flags...] [-o <out.glb>] [--report <r.json>]
+    \\      e.g.: --textures etc1s --quality 128 --max-size 1024 --quantize --meshopt
+    \\      flags-only runs exactly the named steps; with --preset they patch/add/remove steps.
+    \\      --prune/--no-prune --dedup --weld[TOL] --join --textures[FMT] --quantize
+    \\      --simplify[RATIO] --compress --animops --target <mobile|desktop|web>
+    \\      knobs imply their step: --quality --max-size --rdo --mips/--no-mips --zstd
+    \\      --position-bits --uv-bits --meshopt-compression --simplify-error
+    \\      --anim-epsilon --skip-texture <name|#idx> --strip-animations ... (see README)
     \\
     \\Batch: multiple inputs are processed one by one from their sources into
     \\--out-dir (default: each input's own directory) as <stem>.opt.glb; an
@@ -53,6 +64,7 @@ pub fn run(init: std.process.Init) !u8 {
         .textures => try cmdTextures(init, args[1..]),
         .presets => try cmdPresets(init),
         .optimize => try cmdOptimize(init, args[1..]),
+        .update => try cmdUpdate(init, args[1..]),
         .version => blk: {
             var stdout_buf: [256]u8 = undefined;
             var wtr = std.Io.File.stdout().writer(init.io, &stdout_buf);
@@ -89,13 +101,14 @@ fn reportLoadErr(cmd: []const u8, path: []const u8, err: anyerror) void {
     }
 }
 
-const Cmd = enum { info, textures, presets, optimize, version, help, unknown };
+const Cmd = enum { info, textures, presets, optimize, update, version, help, unknown };
 
 fn cmdId(s: []const u8) Cmd {
     if (std.mem.eql(u8, s, "info")) return .info;
     if (std.mem.eql(u8, s, "textures")) return .textures;
     if (std.mem.eql(u8, s, "presets")) return .presets;
     if (std.mem.eql(u8, s, "optimize")) return .optimize;
+    if (std.mem.eql(u8, s, "update")) return .update;
     if (std.mem.eql(u8, s, "version") or std.mem.eql(u8, s, "--version") or std.mem.eql(u8, s, "-V")) return .version;
     if (std.mem.eql(u8, s, "help") or std.mem.eql(u8, s, "--help") or std.mem.eql(u8, s, "-h")) return .help;
     return .unknown;
@@ -797,6 +810,1104 @@ fn batchOutPath(a: std.mem.Allocator, input: []const u8, out_dir: ?[]const u8) !
     return std.fmt.allocPrint(a, "{s}/{s}.opt.glb", .{ dir.?, clean });
 }
 
+/// Tri-state for one pipeline step as named by optimize flags:
+/// unset = don't touch, on = ensure present (patch params), off = remove.
+const Tri = enum { unset, on, off };
+
+fn triFromBool(b: bool) Tri {
+    return if (b) .on else .off;
+}
+
+/// Everything `--flag`-style optimization asks for, collected during argv
+/// parsing and merged into a preset afterwards. Steps are named gltfpack-
+/// style (enable switches + knobs that imply their step) so a plain
+/// preset file is only needed for the exotic leftovers flags cannot say
+/// (texture rules, multi-field per-image overrides). Every field is
+/// optional: only what the user typed patches the base preset.
+const FlagPatch = struct {
+    target: ?core.preset.Target = null,
+
+    prune: Tri = .unset,
+    prune_unused_nodes: ?bool = null,
+    prune_unused_materials: ?bool = null,
+    prune_unused_textures: ?bool = null,
+    prune_animations: ?bool = null,
+
+    dedup: Tri = .unset,
+    dedup_accessors: ?bool = null,
+    dedup_meshes: ?bool = null,
+    dedup_materials: ?bool = null,
+
+    weld: Tri = .unset,
+    weld_tolerance: ?f32 = null,
+
+    join: Tri = .unset,
+
+    textures: Tri = .unset,
+    tex_format: ?core.preset.TextureFormat = null,
+    tex_quality: ?u8 = null,
+    tex_rdo: ?f32 = null,
+    tex_renormalize: ?bool = null,
+    tex_mips: ?bool = null,
+    tex_max_size: ?u32 = null,
+    tex_supercompression: ?core.preset.Supercompression = null,
+    tex_apply_rules: ?bool = null,
+    tex_reencode_ktx2: ?bool = null,
+    skip_textures: std.ArrayList(core.preset.TextureOverride) = .empty,
+
+    quantize: Tri = .unset,
+    q_position_bits: ?u5 = null,
+    q_uv_bits: ?u5 = null,
+    q_normal_oct: ?bool = null,
+    q_meshopt_compression: ?bool = null,
+
+    simplify: Tri = .unset,
+    s_ratio: ?f32 = null,
+    s_error: ?f32 = null,
+    s_aggressive: ?bool = null,
+    s_lock_borders: ?bool = null,
+    s_use_attributes: ?bool = null,
+    s_weight_normal: ?f32 = null,
+    s_weight_uv: ?f32 = null,
+
+    compress: Tri = .unset,
+
+    animops: Tri = .unset,
+    a_remove_constant: ?bool = null,
+    a_epsilon: ?f32 = null,
+
+    fn anyStep(self: *const FlagPatch) bool {
+        return self.prune != .unset or self.dedup != .unset or
+            self.weld != .unset or self.join != .unset or
+            self.textures != .unset or self.quantize != .unset or
+            self.simplify != .unset or self.compress != .unset or
+            self.animops != .unset or self.skip_textures.items.len > 0;
+    }
+
+    fn tri(self: *const FlagPatch, kind: core.preset.StepKind) Tri {
+        return switch (kind) {
+            .prune => self.prune,
+            .dedup => self.dedup,
+            .weld => self.weld,
+            .join => self.join,
+            .textures => self.textures,
+            .quantize => self.quantize,
+            .simplify => self.simplify,
+            .compress => self.compress,
+            .animops => self.animops,
+        };
+    }
+};
+
+const FlagError = error{ BadFlag, OutOfMemory };
+
+fn badFlag(name: []const u8, msg: []const u8) FlagError {
+    std.debug.print("optimize: {s}: {s}\n", .{ name, msg });
+    return error.BadFlag;
+}
+
+/// Value for a flag: the `=value` part if present, else the next argv
+/// (consumed by advancing `idx` onto it; the caller's loop post-increment
+/// then steps past it).
+fn flagValue(args: []const []const u8, idx: *usize, name: []const u8, inline_val: ?[]const u8) FlagError![]const u8 {
+    if (inline_val) |v| {
+        if (v.len == 0) return badFlag(name, "needs a value");
+        return v;
+    }
+    idx.* += 1;
+    if (idx.* >= args.len) return badFlag(name, "needs a value");
+    return args[idx.*];
+}
+
+fn probeBoolStr(v: []const u8) ?bool {
+    if (std.mem.eql(u8, v, "true") or std.mem.eql(u8, v, "1")) return true;
+    if (std.mem.eql(u8, v, "false") or std.mem.eql(u8, v, "0")) return false;
+    return null;
+}
+
+fn parseBoolStr(name: []const u8, v: []const u8) FlagError!bool {
+    if (probeBoolStr(v)) |b| return b;
+    std.debug.print("optimize: {s}: expected true/false, got '{s}'\n", .{ name, v });
+    return error.BadFlag;
+}
+
+/// Boolean flag value: bare flag = true, `=false` flips, `--no-x` negates.
+fn boolFlagValue(name: []const u8, inline_val: ?[]const u8, negated: bool) FlagError!bool {
+    const base = if (inline_val) |v| try parseBoolStr(name, v) else true;
+    return if (negated) !base else base;
+}
+
+fn intFlagValue(comptime T: type, name: []const u8, v: []const u8) FlagError!T {
+    return std.fmt.parseInt(T, v, 10) catch {
+        std.debug.print("optimize: {s}: invalid value '{s}'\n", .{ name, v });
+        return error.BadFlag;
+    };
+}
+
+fn floatFlagValue(name: []const u8, v: []const u8) FlagError!f32 {
+    const f = std.fmt.parseFloat(f32, v) catch {
+        std.debug.print("optimize: {s}: invalid value '{s}'\n", .{ name, v });
+        return error.BadFlag;
+    };
+    if (!std.math.isFinite(f)) return badFlag(name, "value must be finite");
+    return f;
+}
+
+fn lowerEnum(comptime E: type, s: []const u8) ?E {
+    var buf: [32]u8 = undefined;
+    if (s.len > buf.len) return null;
+    for (s, 0..) |c, i| buf[i] = std.ascii.toLower(c);
+    return std.meta.stringToEnum(E, buf[0..s.len]);
+}
+
+fn ratioFlagValue(name: []const u8, v: []const u8) FlagError!f32 {
+    const f = try floatFlagValue(name, v);
+    if (!(f > 0 and f <= 1)) return badFlag(name, "ratio must be in (0, 1]");
+    return f;
+}
+
+/// Parse one `--step...` flag (name already split from any `=value`).
+/// `idx` points at the flag argv; value consumption advances it.
+fn parseStepFlag(gpa: std.mem.Allocator, args: []const []const u8, idx: *usize, name: []const u8, inline_val: ?[]const u8, patch: *FlagPatch) FlagError!void {
+    const starts = std.mem.startsWith;
+
+    // --target <mobile|desktop|web>
+    if (std.mem.eql(u8, name, "--target")) {
+        const v = try flagValue(args, idx, name, inline_val);
+        patch.target = lowerEnum(core.preset.Target, v) orelse {
+            std.debug.print("optimize: {s}: expected mobile, desktop or web, got '{s}'\n", .{ name, v });
+            return error.BadFlag;
+        };
+        return;
+    }
+
+    // Step switches: --prune / --no-prune (and =true/=false spellings).
+    if (std.mem.eql(u8, name, "--prune") or std.mem.eql(u8, name, "--dedup") or std.mem.eql(u8, name, "--join") or
+        std.mem.eql(u8, name, "--quantize") or std.mem.eql(u8, name, "--animops") or
+        std.mem.eql(u8, name, "--compress") or std.mem.eql(u8, name, "--meshopt"))
+    {
+        const tri = triFromBool(try boolFlagValue(name, inline_val, false));
+        if (std.mem.eql(u8, name, "--prune")) patch.prune = tri else if (std.mem.eql(u8, name, "--dedup")) patch.dedup = tri else if (std.mem.eql(u8, name, "--join")) patch.join = tri else if (std.mem.eql(u8, name, "--quantize")) patch.quantize = tri else if (std.mem.eql(u8, name, "--animops")) patch.animops = tri else patch.compress = tri;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--no-prune") or std.mem.eql(u8, name, "--no-dedup") or std.mem.eql(u8, name, "--no-join") or
+        std.mem.eql(u8, name, "--no-quantize") or std.mem.eql(u8, name, "--no-animops") or
+        std.mem.eql(u8, name, "--no-compress") or std.mem.eql(u8, name, "--no-meshopt"))
+    {
+        const tri = triFromBool(try boolFlagValue(name, inline_val, true));
+        if (std.mem.eql(u8, name, "--no-prune")) patch.prune = tri else if (std.mem.eql(u8, name, "--no-dedup")) patch.dedup = tri else if (std.mem.eql(u8, name, "--no-join")) patch.join = tri else if (std.mem.eql(u8, name, "--no-quantize")) patch.quantize = tri else if (std.mem.eql(u8, name, "--no-animops")) patch.animops = tri else patch.compress = tri;
+        return;
+    }
+
+    // --weld / --weld=<tolerance> / --weld <tolerance> / --weld-tolerance <f>
+    if (std.mem.eql(u8, name, "--weld")) {
+        if (inline_val) |v| {
+            if (probeBoolStr(v)) |b| {
+                patch.weld = triFromBool(b);
+                return;
+            }
+            patch.weld_tolerance = try floatFlagValue(name, v);
+            patch.weld = .on;
+            return;
+        }
+        patch.weld = .on;
+        if (idx.* + 1 < args.len and !starts(u8, args[idx.* + 1], "-")) {
+            if (std.fmt.parseFloat(f32, args[idx.* + 1])) |f| {
+                if (std.math.isFinite(f)) {
+                    patch.weld_tolerance = f;
+                    idx.* += 1;
+                }
+            } else |_| {}
+        }
+        return;
+    }
+    if (std.mem.eql(u8, name, "--no-weld")) {
+        patch.weld = triFromBool(try boolFlagValue(name, inline_val, true));
+        return;
+    }
+    if (std.mem.eql(u8, name, "--weld-tolerance")) {
+        patch.weld_tolerance = try floatFlagValue(name, try flagValue(args, idx, name, inline_val));
+        patch.weld = .on;
+        return;
+    }
+
+    // --simplify / --simplify=<ratio> / --simplify <ratio> + knobs
+    if (std.mem.eql(u8, name, "--simplify")) {
+        if (inline_val) |v| {
+            if (probeBoolStr(v)) |b| {
+                patch.simplify = triFromBool(b);
+                return;
+            }
+            patch.s_ratio = try ratioFlagValue(name, v);
+            patch.simplify = .on;
+            return;
+        }
+        patch.simplify = .on;
+        if (idx.* + 1 < args.len and !starts(u8, args[idx.* + 1], "-")) {
+            if (std.fmt.parseFloat(f32, args[idx.* + 1])) |_| {
+                patch.s_ratio = try ratioFlagValue(name, args[idx.* + 1]);
+                idx.* += 1;
+            } else |_| {}
+        }
+        return;
+    }
+    if (std.mem.eql(u8, name, "--no-simplify")) {
+        patch.simplify = triFromBool(try boolFlagValue(name, inline_val, true));
+        return;
+    }
+    if (std.mem.eql(u8, name, "--simplify-ratio")) {
+        patch.s_ratio = try ratioFlagValue(name, try flagValue(args, idx, name, inline_val));
+        patch.simplify = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--simplify-error")) {
+        patch.s_error = try floatFlagValue(name, try flagValue(args, idx, name, inline_val));
+        patch.simplify = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--simplify-aggressive") or std.mem.eql(u8, name, "--aggressive")) {
+        patch.s_aggressive = try boolFlagValue(name, inline_val, false);
+        patch.simplify = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--no-simplify-aggressive") or std.mem.eql(u8, name, "--no-aggressive")) {
+        patch.s_aggressive = try boolFlagValue(name, inline_val, true);
+        patch.simplify = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--lock-borders")) {
+        patch.s_lock_borders = try boolFlagValue(name, inline_val, false);
+        patch.simplify = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--no-lock-borders")) {
+        patch.s_lock_borders = try boolFlagValue(name, inline_val, true);
+        patch.simplify = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--simplify-attributes")) {
+        patch.s_use_attributes = try boolFlagValue(name, inline_val, false);
+        patch.simplify = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--no-simplify-attributes")) {
+        patch.s_use_attributes = try boolFlagValue(name, inline_val, true);
+        patch.simplify = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--weight-normal")) {
+        patch.s_weight_normal = try floatFlagValue(name, try flagValue(args, idx, name, inline_val));
+        patch.simplify = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--weight-uv")) {
+        patch.s_weight_uv = try floatFlagValue(name, try flagValue(args, idx, name, inline_val));
+        patch.simplify = .on;
+        return;
+    }
+
+    // --textures / --textures=<format> / --textures <format> + knobs
+    if (std.mem.eql(u8, name, "--textures")) {
+        if (inline_val) |v| {
+            if (probeBoolStr(v)) |b| {
+                patch.textures = triFromBool(b);
+                return;
+            }
+            patch.tex_format = lowerEnum(core.preset.TextureFormat, v) orelse {
+                std.debug.print("optimize: {s}: expected auto, astc, bc7, etc1s or uastc, got '{s}'\n", .{ name, v });
+                return error.BadFlag;
+            };
+            patch.textures = .on;
+            return;
+        }
+        patch.textures = .on;
+        // A following bare word (no path/dot — inputs are .glb/.gltf) is the
+        // format; validate strictly so typos error instead of becoming inputs.
+        if (idx.* + 1 < args.len and !starts(u8, args[idx.* + 1], "-") and
+            std.mem.indexOfScalar(u8, args[idx.* + 1], '.') == null and
+            std.mem.indexOfScalar(u8, args[idx.* + 1], '/') == null)
+        {
+            const f = lowerEnum(core.preset.TextureFormat, args[idx.* + 1]) orelse {
+                std.debug.print("optimize: {s}: expected auto, astc, bc7, etc1s or uastc, got '{s}'\n", .{ name, args[idx.* + 1] });
+                return error.BadFlag;
+            };
+            patch.tex_format = f;
+            idx.* += 1;
+        }
+        return;
+    }
+    if (std.mem.eql(u8, name, "--no-textures")) {
+        patch.textures = triFromBool(try boolFlagValue(name, inline_val, true));
+        return;
+    }
+    if (std.mem.eql(u8, name, "--texture-format")) {
+        const v = try flagValue(args, idx, name, inline_val);
+        patch.tex_format = lowerEnum(core.preset.TextureFormat, v) orelse {
+            std.debug.print("optimize: {s}: expected auto, astc, bc7, etc1s or uastc, got '{s}'\n", .{ name, v });
+            return error.BadFlag;
+        };
+        patch.textures = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--quality")) {
+        patch.tex_quality = try intFlagValue(u8, name, try flagValue(args, idx, name, inline_val));
+        patch.textures = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--max-size") or std.mem.eql(u8, name, "--texture-size")) {
+        patch.tex_max_size = try intFlagValue(u32, name, try flagValue(args, idx, name, inline_val));
+        patch.textures = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--rdo") or std.mem.eql(u8, name, "--rdo-lambda")) {
+        patch.tex_rdo = try floatFlagValue(name, try flagValue(args, idx, name, inline_val));
+        patch.textures = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--mips") or std.mem.eql(u8, name, "--no-mips")) {
+        patch.tex_mips = try boolFlagValue(name, inline_val, starts(u8, name, "--no-"));
+        patch.textures = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--normal-renormalize") or std.mem.eql(u8, name, "--normal-maps-renormalize") or
+        std.mem.eql(u8, name, "--no-normal-renormalize") or std.mem.eql(u8, name, "--no-normal-maps-renormalize"))
+    {
+        patch.tex_renormalize = try boolFlagValue(name, inline_val, starts(u8, name, "--no-"));
+        patch.textures = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--supercompression")) {
+        const v = try flagValue(args, idx, name, inline_val);
+        patch.tex_supercompression = lowerEnum(core.preset.Supercompression, v) orelse {
+            std.debug.print("optimize: {s}: expected none or zstd, got '{s}'\n", .{ name, v });
+            return error.BadFlag;
+        };
+        patch.textures = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--zstd") or std.mem.eql(u8, name, "--no-zstd")) {
+        const b = try boolFlagValue(name, inline_val, starts(u8, name, "--no-"));
+        patch.tex_supercompression = if (b) .zstd else .none;
+        patch.textures = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--reencode-ktx2") or std.mem.eql(u8, name, "--no-reencode-ktx2")) {
+        patch.tex_reencode_ktx2 = try boolFlagValue(name, inline_val, starts(u8, name, "--no-"));
+        patch.textures = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--apply-rules") or std.mem.eql(u8, name, "--no-apply-rules")) {
+        patch.tex_apply_rules = try boolFlagValue(name, inline_val, starts(u8, name, "--no-"));
+        patch.textures = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--skip-texture")) {
+        const v = try flagValue(args, idx, name, inline_val);
+        var ov: core.preset.TextureOverride = .{ .skip = true };
+        if (starts(u8, v, "#")) {
+            ov.image = intFlagValue(u32, name, v[1..]) catch return error.BadFlag;
+        } else {
+            ov.name = v;
+        }
+        patch.skip_textures.append(gpa, ov) catch return error.OutOfMemory;
+        patch.textures = .on;
+        return;
+    }
+
+    // Quantize knobs (imply --quantize)
+    if (std.mem.eql(u8, name, "--position-bits")) {
+        patch.q_position_bits = try intFlagValue(u5, name, try flagValue(args, idx, name, inline_val));
+        patch.quantize = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--uv-bits")) {
+        patch.q_uv_bits = try intFlagValue(u5, name, try flagValue(args, idx, name, inline_val));
+        patch.quantize = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--normal-oct") or std.mem.eql(u8, name, "--no-normal-oct")) {
+        patch.q_normal_oct = try boolFlagValue(name, inline_val, starts(u8, name, "--no-"));
+        patch.quantize = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--meshopt-compression") or std.mem.eql(u8, name, "--no-meshopt-compression")) {
+        patch.q_meshopt_compression = try boolFlagValue(name, inline_val, starts(u8, name, "--no-"));
+        patch.quantize = .on;
+        return;
+    }
+
+    // Prune knobs (imply --prune). --strip-animations ensures the step
+    // exists (a bare strip flag with no prune step used to no-op silently).
+    if (std.mem.eql(u8, name, "--prune-unused-nodes") or std.mem.eql(u8, name, "--no-prune-unused-nodes")) {
+        patch.prune_unused_nodes = try boolFlagValue(name, inline_val, starts(u8, name, "--no-"));
+        patch.prune = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--prune-unused-materials") or std.mem.eql(u8, name, "--no-prune-unused-materials")) {
+        patch.prune_unused_materials = try boolFlagValue(name, inline_val, starts(u8, name, "--no-"));
+        patch.prune = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--prune-unused-textures") or std.mem.eql(u8, name, "--no-prune-unused-textures")) {
+        patch.prune_unused_textures = try boolFlagValue(name, inline_val, starts(u8, name, "--no-"));
+        patch.prune = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--strip-animations")) {
+        patch.prune_animations = !(try boolFlagValue(name, inline_val, false));
+        patch.prune = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--keep-animations")) {
+        patch.prune_animations = try boolFlagValue(name, inline_val, false);
+        patch.prune = .on;
+        return;
+    }
+
+    // Dedup knobs (imply --dedup)
+    if (std.mem.eql(u8, name, "--dedup-accessors") or std.mem.eql(u8, name, "--no-dedup-accessors")) {
+        patch.dedup_accessors = try boolFlagValue(name, inline_val, starts(u8, name, "--no-"));
+        patch.dedup = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--dedup-meshes") or std.mem.eql(u8, name, "--no-dedup-meshes")) {
+        patch.dedup_meshes = try boolFlagValue(name, inline_val, starts(u8, name, "--no-"));
+        patch.dedup = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--dedup-materials") or std.mem.eql(u8, name, "--no-dedup-materials")) {
+        patch.dedup_materials = try boolFlagValue(name, inline_val, starts(u8, name, "--no-"));
+        patch.dedup = .on;
+        return;
+    }
+
+    // Animops knobs (imply --animops)
+    if (std.mem.eql(u8, name, "--anim-epsilon")) {
+        patch.a_epsilon = try floatFlagValue(name, try flagValue(args, idx, name, inline_val));
+        patch.animops = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--remove-constant-tracks") or std.mem.eql(u8, name, "--no-remove-constant-tracks")) {
+        patch.a_remove_constant = try boolFlagValue(name, inline_val, starts(u8, name, "--no-"));
+        patch.animops = .on;
+        return;
+    }
+    if (std.mem.eql(u8, name, "--keep-constant-tracks")) {
+        patch.a_remove_constant = try boolFlagValue(name, inline_val, true);
+        patch.animops = .on;
+        return;
+    }
+
+    return badFlag(name, "unknown option (try assetty -h)");
+}
+
+fn applyPatchToStep(a: std.mem.Allocator, step: *core.preset.Step, patch: *const FlagPatch) !void {
+    switch (step.*) {
+        .prune => |*p| {
+            if (patch.prune_unused_nodes) |v| p.unused_nodes = v;
+            if (patch.prune_unused_materials) |v| p.unused_materials = v;
+            if (patch.prune_unused_textures) |v| p.unused_textures = v;
+            if (patch.prune_animations) |v| p.animations = v;
+        },
+        .dedup => |*p| {
+            if (patch.dedup_accessors) |v| p.accessors = v;
+            if (patch.dedup_meshes) |v| p.meshes = v;
+            if (patch.dedup_materials) |v| p.materials = v;
+        },
+        .weld => |*p| {
+            if (patch.weld_tolerance) |v| p.tolerance = v;
+        },
+        .join => {},
+        .textures => |*p| {
+            if (patch.tex_format) |v| p.format = v;
+            if (patch.tex_quality) |v| p.quality = v;
+            if (patch.tex_rdo) |v| p.rdo_lambda = v;
+            if (patch.tex_renormalize) |v| p.normal_maps_renormalize = v;
+            if (patch.tex_mips) |v| p.generate_mips = v;
+            if (patch.tex_max_size) |v| p.max_size = v;
+            if (patch.tex_supercompression) |v| p.supercompression = v;
+            if (patch.tex_apply_rules) |v| p.apply_rules = v;
+            if (patch.tex_reencode_ktx2) |v| p.reencode_ktx2 = v;
+            if (patch.skip_textures.items.len > 0) {
+                const merged = try a.alloc(core.preset.TextureOverride, p.overrides.len + patch.skip_textures.items.len);
+                @memcpy(merged[0..p.overrides.len], p.overrides);
+                @memcpy(merged[p.overrides.len..], patch.skip_textures.items);
+                p.overrides = merged;
+            }
+        },
+        .quantize => |*p| {
+            if (patch.q_position_bits) |v| p.position_bits = v;
+            if (patch.q_uv_bits) |v| p.uv_bits = v;
+            if (patch.q_normal_oct) |v| p.normal_oct = v;
+            if (patch.q_meshopt_compression) |v| p.meshopt_compression = v;
+        },
+        .simplify => |*p| {
+            if (patch.s_ratio) |v| p.target_ratio = v;
+            if (patch.s_error) |v| p.error_tolerance = v;
+            if (patch.s_aggressive) |v| p.aggressive = v;
+            if (patch.s_lock_borders) |v| p.lock_borders = v;
+            if (patch.s_use_attributes) |v| p.use_attributes = v;
+            if (patch.s_weight_normal) |v| p.weight_normal = v;
+            if (patch.s_weight_uv) |v| p.weight_uv = v;
+        },
+        .compress => {},
+        .animops => |*p| {
+            if (patch.a_remove_constant) |v| p.remove_constant_tracks = v;
+            if (patch.a_epsilon) |v| p.epsilon = v;
+        },
+    }
+}
+
+fn stepOrderIndex(kind: core.preset.StepKind) usize {
+    for (core.spec_json.step_order, 0..) |k, i| {
+        if (k == kind) return i;
+    }
+    unreachable;
+}
+
+fn defaultStepFor(kind: core.preset.StepKind) core.preset.Step {
+    return switch (kind) {
+        .prune => .{ .prune = .{} },
+        .dedup => .{ .dedup = .{} },
+        .weld => .{ .weld = .{} },
+        .join => .{ .join = .{} },
+        .textures => .{ .textures = .{} },
+        .quantize => .{ .quantize = .{} },
+        .simplify => .{ .simplify = .{} },
+        .compress => .{ .compress = .{} },
+        .animops => .{ .animops = .{} },
+    };
+}
+
+/// Merge flag patches into a base preset: `off` steps are removed, `on`
+/// steps are patched in place or inserted (struct defaults + patches) at
+/// their canonical position. The base preset is never mutated.
+fn mergeStepFlags(a: std.mem.Allocator, base: core.preset.Preset, patch: *const FlagPatch) !core.preset.Preset {
+    var steps: std.ArrayList(core.preset.Step) = .empty;
+    defer steps.deinit(a);
+    try steps.appendSlice(a, base.steps);
+
+    for (core.spec_json.step_order) |kind| {
+        switch (patch.tri(kind)) {
+            .unset => {},
+            .off => {
+                for (steps.items, 0..) |s, si| {
+                    if (std.meta.activeTag(s) == kind) {
+                        _ = steps.orderedRemove(si);
+                        break;
+                    }
+                }
+            },
+            .on => {
+                var found: ?usize = null;
+                for (steps.items, 0..) |s, si| {
+                    if (std.meta.activeTag(s) == kind) {
+                        found = si;
+                        break;
+                    }
+                }
+                if (found) |si| {
+                    try applyPatchToStep(a, &steps.items[si], patch);
+                } else {
+                    var pos: usize = steps.items.len;
+                    for (steps.items, 0..) |s, si| {
+                        if (stepOrderIndex(std.meta.activeTag(s)) > stepOrderIndex(kind)) {
+                            pos = si;
+                            break;
+                        }
+                    }
+                    var st = defaultStepFor(kind);
+                    try applyPatchToStep(a, &st, patch);
+                    try steps.insert(a, pos, st);
+                }
+            },
+        }
+    }
+
+    var out = base;
+    out.steps = try steps.toOwnedSlice(a);
+    if (patch.target) |t| out.target = t;
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// update: check GitHub releases (signed manifest), optionally self-install
+// ---------------------------------------------------------------------------
+//
+// The CLI twin of the app updater (app/src/update.zig). It cannot import
+// that module: the CLI-only build (-Dapp=false) has no nanoui import, and
+// the app module needs it only for its Release/newer helpers. The trust
+// contract is identical and shared: manifest.json + detached Ed25519
+// signature verified against the public key baked into core/update_key.zig
+// BEFORE anything in the manifest is believed; the archive's sha256 comes
+// from that signed manifest; the staged program must report the announced
+// version before it is swapped over the running exe (copy beside it, then
+// rename — on Windows the old exe is renamed aside first).
+
+const upd_windows = builtin.os.tag == .windows;
+const upd_curl = if (upd_windows) "C:\\Windows\\System32\\curl.exe" else "/usr/bin/curl";
+const upd_tar = if (upd_windows) "C:\\Windows\\System32\\tar.exe" else "/usr/bin/tar";
+
+fn updateAssetFor(os: []const u8, arch: []const u8) []const u8 {
+    if (std.mem.eql(u8, os, "windows")) {
+        if (std.mem.eql(u8, arch, "x64")) return "assetty-windows-x64.zip";
+    } else if (std.mem.eql(u8, os, "macos")) {
+        if (std.mem.eql(u8, arch, "arm64")) return "assetty-macos-arm64.zip";
+        if (std.mem.eql(u8, arch, "x64")) return "assetty-macos-x64.zip";
+    } else if (std.mem.eql(u8, os, "linux")) {
+        if (std.mem.eql(u8, arch, "x64")) return "assetty-linux-x64.tar.gz";
+        if (std.mem.eql(u8, arch, "arm64")) return "assetty-linux-arm64.tar.gz";
+    }
+    return "assetty-unknown";
+}
+
+fn updArchName() []const u8 {
+    return switch (builtin.cpu.arch) {
+        .aarch64 => "arm64",
+        .x86_64 => "x64",
+        else => @tagName(builtin.cpu.arch),
+    };
+}
+
+/// `v0.1.0-dev` / `0.1.0+local` compare as `0.1.0`, like the app updater.
+fn comparableVersion(v: []const u8) []const u8 {
+    var s = v;
+    if (s.len > 0 and (s[0] == 'v' or s[0] == 'V')) s = s[1..];
+    var i: usize = 0;
+    while (i < s.len and s[i] != '-' and s[i] != '+') : (i += 1) {}
+    return s[0..i];
+}
+
+fn parseVersionParts(v: []const u8, out: *[8]u64) ?usize {
+    const s = comparableVersion(v);
+    if (s.len == 0) return null;
+    var n: usize = 0;
+    var cur: u64 = 0;
+    var has_digit = false;
+    var idx: usize = 0;
+    while (true) {
+        if (idx == s.len or s[idx] == '.') {
+            if (!has_digit) return null;
+            if (n < out.len) {
+                out[n] = cur;
+                n += 1;
+            }
+            cur = 0;
+            has_digit = false;
+            if (idx == s.len) break;
+        } else {
+            const c = s[idx];
+            if (c < '0' or c > '9') return null;
+            cur = std.math.mul(u64, cur, 10) catch return null;
+            cur = std.math.add(u64, cur, c - '0') catch return null;
+            has_digit = true;
+        }
+        idx += 1;
+    }
+    return n;
+}
+
+/// Dotted-numeric `latest > current`; garbage on either side never wins.
+fn newerVersion(latest: []const u8, current: []const u8) bool {
+    var la: [8]u64 = @splat(0);
+    var ca: [8]u64 = @splat(0);
+    _ = parseVersionParts(latest, &la) orelse return false;
+    _ = parseVersionParts(current, &ca) orelse return false;
+    for (0..8) |i| {
+        if (la[i] != ca[i]) return la[i] > ca[i];
+    }
+    return false;
+}
+
+const ReleaseInfo = struct {
+    version: []const u8,
+    sha256: []const u8,
+};
+
+const UpdateError = error{ BadUpdate, OutOfMemory };
+
+fn updFail(msg: []const u8) UpdateError {
+    std.debug.print("update: {s}\n", .{msg});
+    return error.BadUpdate;
+}
+
+/// `{"version":"0.4.0","files":{"<asset>":{"sha256":"<64 hex>"}}}` — the
+/// release workflow's shape. Strings are duped into `a`; the parsed value
+/// is freed here (callers pass an arena, but nothing may dangle).
+fn parseReleaseManifest(a: std.mem.Allocator, text: []const u8, asset: []const u8) UpdateError!ReleaseInfo {
+    var parsed = std.json.parseFromSlice(std.json.Value, a, text, .{}) catch return updFail("the release manifest is not valid JSON");
+    defer parsed.deinit();
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return updFail("the release manifest is malformed"),
+    };
+    const version = switch (obj.get("version") orelse return updFail("the release manifest has no version")) {
+        .string => |s| s,
+        else => return updFail("the release manifest version is not a string"),
+    };
+    if (version.len == 0) return updFail("the release manifest version is empty");
+    const files = switch (obj.get("files") orelse return updFail("the release manifest lists no files")) {
+        .object => |o| o,
+        else => return updFail("the release manifest files entry is malformed"),
+    };
+    const entry = switch (files.get(asset) orelse return updFail("the release has no asset for this platform")) {
+        .object => |o| o,
+        else => return updFail("the release manifest asset entry is malformed"),
+    };
+    const sha = switch (entry.get("sha256") orelse return updFail("the release manifest asset has no sha256")) {
+        .string => |s| s,
+        else => return updFail("the release manifest sha256 is not a string"),
+    };
+    var digest: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&digest, sha) catch return updFail("the release manifest sha256 is not 64 hex chars");
+    return .{
+        .version = try a.dupe(u8, version),
+        .sha256 = try a.dupe(u8, sha),
+    };
+}
+
+fn updRun(a: std.mem.Allocator, io: std.Io, argv: []const []const u8) ![]const u8 {
+    const r = try std.process.run(a, io, .{ .argv = argv, .stdout_limit = .limited(1 << 20), .stderr_limit = .limited(1 << 20) });
+    if (!r.term.success()) return error.CommandFailed;
+    return r.stdout;
+}
+
+/// `file://` feeds (and bare paths) read straight off disk; anything else
+/// goes through curl. HTTP >= 400 (curl exit 22) maps to FileNotFound so
+/// a missing signature reads as "not signed", not a transport failure.
+fn updFetchText(a: std.mem.Allocator, io: std.Io, url: []const u8) ![]const u8 {
+    if (std.mem.startsWith(u8, url, "file://")) {
+        return std.Io.Dir.cwd().readFileAlloc(io, url["file://".len..], a, .limited(1 << 20));
+    }
+    if (url.len > 0 and (url[0] == '/' or std.mem.startsWith(u8, url, "./") or std.mem.startsWith(u8, url, "../"))) {
+        return std.Io.Dir.cwd().readFileAlloc(io, url, a, .limited(1 << 20));
+    }
+    const r = try std.process.run(a, io, .{ .argv = &.{ upd_curl, "-fsSL", "--max-time", "30", url }, .stdout_limit = .limited(1 << 20), .stderr_limit = .limited(1 << 20) });
+    if (!r.term.success()) {
+        switch (r.term) {
+            .exited => |code| if (code == 22) return error.FileNotFound,
+            else => {},
+        }
+        return error.CommandFailed;
+    }
+    return r.stdout;
+}
+
+fn updVerifyManifest(manifest: []const u8, signature: []const u8) UpdateError!void {
+    const key = core.update_key.public_key_hex;
+    if (key.len == 0) return updFail("this build has no release key, so it cannot trust any feed");
+    const sig_trimmed = std.mem.trim(u8, signature, " \t\r\n");
+    core.update_key.verify(key, manifest, sig_trimmed) catch |err| switch (err) {
+        error.BadSignature, error.InvalidSignature => return updFail("the release manifest signature does not match this build's key"),
+        error.InvalidKey => return updFail("this build has no release key, so it cannot trust any feed"),
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+}
+
+/// One fetch of manifest + signature, verified before parsing. The
+/// signature covers the exact manifest bytes.
+fn updFetchVerified(a: std.mem.Allocator, io: std.Io, feed: []const u8, asset: []const u8) UpdateError!ReleaseInfo {
+    const murl = try std.fmt.allocPrint(a, "{s}/manifest.json", .{feed});
+    const manifest = updFetchText(a, io, murl) catch |err| {
+        std.debug.print("update: fetching the release manifest failed ({s})\n", .{@errorName(err)});
+        return error.BadUpdate;
+    };
+    const surl = try std.fmt.allocPrint(a, "{s}/manifest.json.sig", .{feed});
+    const sig = updFetchText(a, io, surl) catch |err| switch (err) {
+        error.FileNotFound => return updFail("the release manifest is not signed (manifest.json.sig is missing)"),
+        else => {
+            std.debug.print("update: fetching the manifest signature failed ({s})\n", .{@errorName(err)});
+            return error.BadUpdate;
+        },
+    };
+    try updVerifyManifest(manifest, sig);
+    return parseReleaseManifest(a, manifest, asset);
+}
+
+fn updDownloadUrl(a: std.mem.Allocator, feed: []const u8, repo: []const u8, version: []const u8, asset: []const u8) ![]const u8 {
+    if (std.mem.startsWith(u8, feed, "https://github.com/")) {
+        return std.fmt.allocPrint(a, "https://github.com/{s}/releases/download/v{s}/{s}", .{ repo, version, asset });
+    }
+    return std.fmt.allocPrint(a, "{s}/{s}", .{ feed, asset });
+}
+
+fn updDownload(a: std.mem.Allocator, io: std.Io, url: []const u8, dst: []const u8) !void {
+    if (std.mem.startsWith(u8, url, "file://")) {
+        _ = std.Io.Dir.cwd().updateFile(io, url["file://".len..], std.Io.Dir.cwd(), dst, .{ .replace = true }) catch return error.DownloadFailed;
+        return;
+    }
+    _ = try updRun(a, io, &.{ upd_curl, "-fsSL", "--max-time", "900", "-o", dst, url });
+}
+
+/// Streams SHA-256 (release archives are tens of MB; a hostile feed must
+/// not make us allocate the whole file). False = mismatch or unreadable.
+fn updShaMatches(io: std.Io, path: []const u8, want_hex: []const u8) bool {
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return false;
+    defer file.close(io);
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [64 * 1024]u8 = undefined;
+    var reader = file.reader(io, &buf);
+    while (true) {
+        const n = reader.interface.readSliceShort(&buf) catch return false;
+        if (n == 0) break;
+        hasher.update(buf[0..n]);
+    }
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return std.ascii.eqlIgnoreCase(&std.fmt.bytesToHex(digest, .lower), want_hex);
+}
+
+/// Extraction hardening mirrors the app updater: no `-P` (absolute/`..`
+/// members refused by the tools), and the extracted tree may contain only
+/// regular files and directories — no symlink smuggling a program in.
+fn updUnpack(a: std.mem.Allocator, io: std.Io, archive: []const u8, dst: []const u8) !void {
+    if (std.mem.endsWith(u8, archive, ".tar.gz") or std.mem.endsWith(u8, archive, ".tgz") or upd_windows) {
+        _ = try updRun(a, io, &.{ upd_tar, "-xf", archive, "-C", dst, "--no-same-owner", "--no-same-permissions" });
+    } else {
+        _ = try updRun(a, io, &.{ "/usr/bin/unzip", "-q", "-o", archive, "-d", dst });
+    }
+    var dir = try std.Io.Dir.cwd().openDir(io, dst, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(a);
+    defer walker.deinit();
+    while (try walker.next(io)) |e| {
+        switch (e.kind) {
+            .file, .directory => {},
+            else => return error.UnsafeArchiveEntry,
+        }
+    }
+}
+
+fn updFindProgram(a: std.mem.Allocator, io: std.Io, root: []const u8, name: []const u8) ![]const u8 {
+    var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(a);
+    defer walker.deinit();
+    while (try walker.next(io)) |e| {
+        if (e.kind == .file and std.mem.eql(u8, e.basename, name)) return std.fs.path.join(a, &.{ root, e.path });
+    }
+    return error.NoProgram;
+}
+
+fn updCheckStaged(a: std.mem.Allocator, io: std.Io, staged: []const u8, version: []const u8) !void {
+    const said = try updRun(a, io, &.{ staged, "--version" });
+    if (std.mem.indexOf(u8, said, comparableVersion(version)) == null) return error.WrongVersion;
+}
+
+extern "kernel32" fn updMoveFileExW(from: [*:0]const u16, to: [*:0]const u16, flags: u32) callconv(.winapi) i32;
+
+fn updMoveFile(a: std.mem.Allocator, from: []const u8, to: []const u8) !void {
+    const f = try std.unicode.utf8ToUtf16LeAllocZ(a, from);
+    defer a.free(f);
+    const t = try std.unicode.utf8ToUtf16LeAllocZ(a, to);
+    defer a.free(t);
+    if (updMoveFileExW(f, t, 1) == 0) return error.FileBusy; // MOVEFILE_REPLACE_EXISTING
+}
+
+/// Copy the staged program beside `exe`, then rename over it. On Windows
+/// a running .exe cannot be replaced but can be renamed aside first.
+fn updSwapOver(a: std.mem.Allocator, io: std.Io, staged: []const u8, exe: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    const tid = std.Thread.getCurrentId();
+    const fresh = try std.fmt.allocPrint(a, "{s}.new-{d}", .{ exe, tid });
+    defer a.free(fresh);
+    const data = try cwd.readFileAlloc(io, staged, a, .limited(1 << 30));
+    defer a.free(data);
+    const perms: std.Io.File.Permissions = if (upd_windows) .default_file else .fromMode(0o755);
+    try cwd.writeFile(io, .{ .sub_path = fresh, .data = data, .flags = .{ .permissions = perms } });
+    errdefer cwd.deleteFile(io, fresh) catch {};
+    if (!upd_windows) return std.Io.Dir.renameAbsolute(fresh, exe, io);
+    const old = try std.fmt.allocPrint(a, "{s}.old-{d}", .{ exe, tid });
+    defer a.free(old);
+    try updMoveFile(a, exe, old);
+    updMoveFile(a, fresh, exe) catch |err| {
+        updMoveFile(a, old, exe) catch {};
+        return err;
+    };
+}
+
+fn updEnv(a: std.mem.Allocator, name: [*:0]const u8) ?[]const u8 {
+    const v = std.c.getenv(name) orelse return null;
+    const s = std.mem.span(v);
+    if (s.len == 0) return null;
+    return a.dupe(u8, s) catch null;
+}
+
+/// Writable base for update staging: $ASSETTY_CACHE_DIR, then
+/// $XDG_CACHE_HOME / ~/.cache (~/Library/Caches on macOS), else the dev
+/// `.zig-cache/assetty-app` next to the cwd.
+fn updCacheBase(a: std.mem.Allocator) ![]const u8 {
+    if (updEnv(a, "ASSETTY_CACHE_DIR")) |v| return v;
+    if (builtin.os.tag != .windows) {
+        if (updEnv(a, "XDG_CACHE_HOME")) |v| return std.fmt.allocPrint(a, "{s}/assetty", .{v});
+    }
+    if (updEnv(a, "HOME")) |home| {
+        if (builtin.os.tag == .macos) return std.fmt.allocPrint(a, "{s}/Library/Caches/assetty", .{home});
+        if (upd_windows) {
+            if (updEnv(a, "LOCALAPPDATA")) |la| return std.fmt.allocPrint(a, "{s}/assetty", .{la});
+            return std.fmt.allocPrint(a, "{s}/AppData/Local/assetty", .{home});
+        }
+        return std.fmt.allocPrint(a, "{s}/.cache/assetty", .{home});
+    }
+    return a.dupe(u8, ".zig-cache/assetty-app");
+}
+
+/// Download → sha256 → unpack → staged `--version` → swap over `exe`.
+/// The staging dir is removed on every outcome; failures leave `exe`
+/// untouched (the swap is the last step).
+fn updInstall(a: std.mem.Allocator, io: std.Io, feed: []const u8, repo: []const u8, asset: []const u8, exe: []const u8, release: ReleaseInfo) UpdateError!void {
+    const cache = try updCacheBase(a);
+    const dir = try std.fmt.allocPrint(a, "{s}{c}updates{c}{s}", .{ cache, std.fs.path.sep, std.fs.path.sep, release.version });
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    std.Io.Dir.cwd().createDirPath(io, dir) catch return updFail("cannot create the update cache directory (set ASSETTY_CACHE_DIR to a writable path)");
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const url = try updDownloadUrl(a, feed, repo, release.version, asset);
+    const archive = try std.fmt.allocPrint(a, "{s}{c}{s}", .{ dir, std.fs.path.sep, asset });
+    updDownload(a, io, url, archive) catch {
+        std.debug.print("update: downloading {s} failed (network or curl missing?)\n", .{url});
+        return error.BadUpdate;
+    };
+    if (!updShaMatches(io, archive, release.sha256)) {
+        return updFail("the downloaded archive does not match the signed manifest (checksum mismatch)");
+    }
+
+    const unpacked = try std.fmt.allocPrint(a, "{s}{c}unpacked", .{ dir, std.fs.path.sep });
+    std.Io.Dir.cwd().createDirPath(io, unpacked) catch return updFail("cannot create the unpack directory");
+    updUnpack(a, io, archive, unpacked) catch return updFail("unpacking the release archive failed");
+    std.Io.Dir.cwd().deleteFile(io, archive) catch {};
+
+    const staged = updFindProgram(a, io, unpacked, std.fs.path.basename(exe)) catch {
+        return updFail("the release archive contains no assetty program");
+    };
+    updCheckStaged(a, io, staged, release.version) catch {
+        std.debug.print("update: the staged program does not report version {s}; refusing to install\n", .{release.version});
+        return error.BadUpdate;
+    };
+    updSwapOver(a, io, staged, exe) catch |err| {
+        std.debug.print("update: installing over {s} failed ({s}); the verified download is at {s}\n", .{ exe, @errorName(err), url });
+        return error.BadUpdate;
+    };
+}
+
+const update_usage =
+    \\assetty update — check for a newer release (and optionally install it)
+    \\
+    \\Usage:
+    \\  assetty update [--check] [--json] [--feed <url|path>]
+    \\  assetty update check [--json] [--feed <url|path>]
+    \\
+    \\--check (or positional `check`) only reports; bare `update` downloads the
+    \\new archive, verifies the Ed25519-signed manifest and the archive sha256,
+    \\checks the staged binary reports the new version, then replaces this
+    \\binary. --feed overrides the release feed (file:// dir for staging).
+    \\Exit codes: 0 ok (also when up to date / update available in --check), 2 error.
+;
+
+fn cmdUpdate(init: std.process.Init, args: []const []const u8) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
+
+    var check_only = false;
+    var as_json = false;
+    var feed_arg: ?[]const u8 = null;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--check") or std.mem.eql(u8, a, "check")) {
+            check_only = true;
+        } else if (std.mem.eql(u8, a, "--json")) {
+            as_json = true;
+        } else if (std.mem.eql(u8, a, "--feed")) {
+            i += 1;
+            if (i >= args.len) {
+                std.debug.print("update: --feed needs a url or path\n", .{});
+                return 2;
+            }
+            feed_arg = args[i];
+        } else if (std.mem.startsWith(u8, a, "--feed=")) {
+            feed_arg = a["--feed=".len..];
+            if (feed_arg.?.len == 0) {
+                std.debug.print("update: --feed needs a url or path\n", .{});
+                return 2;
+            }
+        } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "help")) {
+            var stdout_buf: [4096]u8 = undefined;
+            var wtr = std.Io.File.stdout().writer(io, &stdout_buf);
+            try wtr.interface.print("{s}\n", .{update_usage});
+            try wtr.interface.flush();
+            return 0;
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            std.debug.print("update: unknown option '{s}' (try assetty update --help)\n", .{a});
+            return 2;
+        } else {
+            std.debug.print("update: unexpected argument '{s}'\n", .{a});
+            return 2;
+        }
+    }
+
+    const asset = updateAssetFor(@tagName(builtin.os.tag), updArchName());
+    if (std.mem.eql(u8, asset, "assetty-unknown")) {
+        std.debug.print("update: no release asset for this platform ({s}/{s})\n", .{ @tagName(builtin.os.tag), updArchName() });
+        return 2;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const feed: []const u8 = if (feed_arg) |f| blk: {
+        if (std.mem.startsWith(u8, f, "file://") or std.mem.startsWith(u8, f, "http://") or std.mem.startsWith(u8, f, "https://")) break :blk f;
+        break :blk try std.fmt.allocPrint(a, "file://{s}", .{f});
+    } else try std.fmt.allocPrint(a, "https://github.com/{s}/releases/latest/download", .{config.repo});
+
+    const release = updFetchVerified(a, io, feed, asset) catch |err| switch (err) {
+        error.BadUpdate => return 2,
+        else => |e| return e,
+    };
+    const available = newerVersion(release.version, config.version);
+    const download_url = try updDownloadUrl(a, feed, config.repo, release.version, asset);
+    const notes_url = try std.fmt.allocPrint(a, "https://github.com/{s}/releases/tag/v{s}", .{ config.repo, release.version });
+
+    var installed = false;
+    if (available and !check_only) {
+        const exe = try std.process.executablePathAlloc(io, a);
+        updInstall(a, io, feed, config.repo, asset, exe, release) catch |err| switch (err) {
+            error.BadUpdate => return 2,
+            else => |e| return e,
+        };
+        installed = true;
+    }
+
+    var stdout_buf: [64 * 1024]u8 = undefined;
+    var wtr = std.Io.File.stdout().writer(io, &stdout_buf);
+    const w = &wtr.interface;
+    if (as_json) {
+        try w.writeAll("{\n  \"current\": ");
+        try jsonStr(w, config.version);
+        try w.writeAll(",\n  \"latest\": ");
+        try jsonStr(w, release.version);
+        try w.print(",\n  \"available\": {s},\n  \"asset\": ", .{if (available) "true" else "false"});
+        try jsonStr(w, asset);
+        try w.writeAll(",\n  \"download_url\": ");
+        try jsonStr(w, download_url);
+        try w.writeAll(",\n  \"notes_url\": ");
+        try jsonStr(w, notes_url);
+        try w.print(",\n  \"mode\": \"{s}\",\n  \"installed\": {s}\n}}\n", .{ if (check_only) "check" else "update", if (installed) "true" else "false" });
+    } else if (installed) {
+        try w.print("updated assetty {s} -> {s}\n", .{ config.version, release.version });
+    } else if (available) {
+        try w.print("update available: assetty {s} -> {s}\n", .{ config.version, release.version });
+        try w.print("  asset: {s}\n  notes: {s}\n", .{ asset, notes_url });
+        if (check_only) try w.writeAll("run 'assetty update' to install it\n");
+    } else {
+        try w.print("assetty {s} is up to date (latest {s})\n", .{ config.version, release.version });
+    }
+    try w.flush();
+    return 0;
+}
+
 fn cmdOptimize(init: std.process.Init, args: []const []const u8) !u8 {
     const gpa = init.gpa;
     const io = init.io;
@@ -806,7 +1917,8 @@ fn cmdOptimize(init: std.process.Init, args: []const []const u8) !u8 {
     var out_arg: ?[]const u8 = null;
     var out_dir_arg: ?[]const u8 = null;
     var report_arg: ?[]const u8 = null;
-    var strip_animations = false;
+    var patch: FlagPatch = .{};
+    defer patch.skip_textures.deinit(gpa);
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -847,10 +1959,19 @@ fn cmdOptimize(init: std.process.Init, args: []const []const u8) !u8 {
             report_arg = args[i];
         } else if (std.mem.startsWith(u8, a, "--report=")) {
             report_arg = a["--report=".len..];
-        } else if (std.mem.eql(u8, a, "--strip-animations")) {
-            strip_animations = true;
+        } else if (std.mem.startsWith(u8, a, "--")) {
+            const eq_at = std.mem.indexOfScalar(u8, a, '=');
+            const name = if (eq_at) |p| a[0..p] else a;
+            const inline_val: ?[]const u8 = if (eq_at) |p| a[p + 1 ..] else null;
+            parseStepFlag(gpa, args, &i, name, inline_val, &patch) catch |err| switch (err) {
+                error.BadFlag => return 2,
+                else => |e| return e,
+            };
         } else if (!std.mem.startsWith(u8, a, "-")) {
             try inputs.append(gpa, a);
+        } else {
+            std.debug.print("optimize: unknown option '{s}' (try assetty -h)\n", .{a});
+            return 2;
         }
     }
 
@@ -862,41 +1983,47 @@ fn cmdOptimize(init: std.process.Init, args: []const []const u8) !u8 {
         std.debug.print("optimize: -o/--out takes a single input; use --out-dir for batch\n", .{});
         return 2;
     }
-    const spec = preset_spec orelse {
-        std.debug.print("optimize: missing --preset <name|path.zon|path.json>\n", .{});
-        return 2;
-    };
-
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
 
-    var detail: []const u8 = "";
-    var p = resolvePreset(io, a, spec, &detail) catch |err| switch (err) {
-        error.UnknownPreset => {
-            std.debug.print("optimize: unknown preset '{s}' (expected mobile/desktop/web, a .zon file or a .json spec)\n", .{spec});
-            return 2;
-        },
-        error.OutOfMemory => return err,
-        else => |e| {
-            if (detail.len > 0) {
-                std.debug.print("optimize: preset '{s}': {s} ('{s}')\n", .{ spec, @errorName(e), detail });
-            } else {
-                std.debug.print("optimize: preset '{s}': {s}\n", .{ spec, @errorName(e) });
-            }
-            return 2;
-        },
+    // Base preset: --preset if given; else a flags-only pipeline built from
+    // exactly the steps the flags named (struct defaults + patches); else a
+    // bare --target means that platform's built-in preset.
+    const base: core.preset.Preset = if (preset_spec) |spec| blk: {
+        var detail: []const u8 = "";
+        break :blk resolvePreset(io, a, spec, &detail) catch |err| switch (err) {
+            error.UnknownPreset => {
+                std.debug.print("optimize: unknown preset '{s}' (expected mobile/desktop/web, a .zon file or a .json spec)\n", .{spec});
+                return 2;
+            },
+            error.OutOfMemory => return err,
+            else => |e| {
+                if (detail.len > 0) {
+                    std.debug.print("optimize: preset '{s}': {s} ('{s}')\n", .{ spec, @errorName(e), detail });
+                } else {
+                    std.debug.print("optimize: preset '{s}': {s}\n", .{ spec, @errorName(e) });
+                }
+                return 2;
+            },
+        };
+    } else if (patch.anyStep()) blk: {
+        break :blk core.preset.Preset{
+            .name = "flags",
+            .target = patch.target orelse .desktop,
+            .steps = &.{},
+        };
+    } else if (patch.target) |t| blk: {
+        break :blk core.preset.platformDefaults(t);
+    } else {
+        std.debug.print("optimize: missing --preset <name|path.zon|path.json> or step flags (e.g. --textures etc1s --quantize)\n", .{});
+        return 2;
     };
 
-    // Convenience override: strip every animation from whichever prune steps
-    // the preset carries. Composes with --preset (built-in or .zon file).
-    if (strip_animations) {
-        const steps = try a.dupe(core.preset.Step, p.steps);
-        for (steps) |*s| switch (s.*) {
-            .prune => |*pp| pp.animations = false,
-            else => {},
-        };
-        p.steps = steps;
+    const p = try mergeStepFlags(a, base, &patch);
+    if (p.steps.len == 0) {
+        std.debug.print("optimize: no steps selected (pass --preset or step flags like --prune --textures --quantize)\n", .{});
+        return 2;
     }
 
     if (inputs.items.len == 1) {
@@ -1122,6 +2249,130 @@ test "single report without overrides still lists empty texture_images" {
     defer parsed.deinit();
     const imgs = parsed.value.object.get("texture_images").?.array.items;
     try testing.expectEqual(@as(usize, 0), imgs.len);
+}
+
+test "step flags parse values, toggles and imply their step" {
+    var patch: FlagPatch = .{};
+    defer patch.skip_textures.deinit(testing.allocator);
+
+    const args = [_][]const u8{ "--quality", "200", "--no-mips", "--simplify", "0.5", "--strip-animations" };
+    var idx: usize = 0;
+    try parseStepFlag(testing.allocator, &args, &idx, "--quality", null, &patch);
+    try testing.expectEqual(@as(usize, 1), idx);
+    try testing.expectEqual(@as(?u8, 200), patch.tex_quality);
+    try testing.expectEqual(Tri.on, patch.textures);
+
+    idx = 2;
+    try parseStepFlag(testing.allocator, &args, &idx, "--no-mips", null, &patch);
+    try testing.expectEqual(@as(usize, 2), idx);
+    try testing.expectEqual(@as(?bool, false), patch.tex_mips);
+
+    idx = 3;
+    try parseStepFlag(testing.allocator, &args, &idx, "--simplify", null, &patch);
+    try testing.expectEqual(@as(usize, 4), idx);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), patch.s_ratio.?, 1e-6);
+    try testing.expectEqual(Tri.on, patch.simplify);
+
+    idx = 5;
+    try parseStepFlag(testing.allocator, &args, &idx, "--strip-animations", null, &patch);
+    try testing.expectEqual(Tri.on, patch.prune);
+    try testing.expectEqual(@as(?bool, false), patch.prune_animations);
+}
+
+test "step flags reject unknown names and bad values" {
+    var patch: FlagPatch = .{};
+    defer patch.skip_textures.deinit(testing.allocator);
+    const args = [_][]const u8{"--bogus"};
+    var idx: usize = 0;
+    try testing.expectError(error.BadFlag, parseStepFlag(testing.allocator, &args, &idx, "--bogus", null, &patch));
+    try testing.expectError(error.BadFlag, parseStepFlag(testing.allocator, &args, &idx, "--quality", "999", &patch));
+    try testing.expectError(error.BadFlag, parseStepFlag(testing.allocator, &args, &idx, "--simplify", "2", &patch));
+}
+
+test "flags merge patches a preset and adds steps in canonical order" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var patch: FlagPatch = .{
+        .textures = .on,
+        .tex_quality = 200,
+        .quantize = .on,
+        .q_meshopt_compression = true,
+        .simplify = .on,
+        .s_ratio = 0.25,
+    };
+    const merged = try mergeStepFlags(a, core.preset.platformDefaults(.mobile), &patch);
+    try testing.expectEqual(@as(usize, 7), merged.steps.len);
+    try testing.expectEqual(core.preset.StepKind.prune, std.meta.activeTag(merged.steps[0]));
+    try testing.expectEqual(core.preset.StepKind.textures, std.meta.activeTag(merged.steps[4]));
+    // mobile base format survives; only the flagged knob changed.
+    try testing.expectEqual(@as(u8, 200), merged.steps[4].textures.quality);
+    try testing.expectEqual(core.preset.TextureFormat.astc, merged.steps[4].textures.format);
+    try testing.expect(merged.steps[5].quantize.meshopt_compression);
+    try testing.expectEqual(core.preset.StepKind.simplify, std.meta.activeTag(merged.steps[6]));
+    try testing.expectApproxEqAbs(@as(f32, 0.25), merged.steps[6].simplify.target_ratio, 1e-6);
+}
+
+test "flags merge removes steps and appends skip-texture overrides" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const base_steps = [_]core.preset.Step{
+        .{ .prune = .{} },
+        .{ .textures = .{ .format = .etc1s } },
+    };
+    const base: core.preset.Preset = .{ .name = "base", .target = .web, .steps = &base_steps };
+    var patch: FlagPatch = .{ .prune = .off, .textures = .on, .quantize = .on, .compress = .on };
+    try patch.skip_textures.append(a, .{ .image = 0, .skip = true });
+
+    const merged = try mergeStepFlags(a, base, &patch);
+    try testing.expectEqual(@as(usize, 3), merged.steps.len);
+    try testing.expectEqual(core.preset.StepKind.textures, std.meta.activeTag(merged.steps[0]));
+    try testing.expectEqual(core.preset.StepKind.quantize, std.meta.activeTag(merged.steps[1]));
+    try testing.expectEqual(core.preset.StepKind.compress, std.meta.activeTag(merged.steps[2]));
+    try testing.expectEqual(@as(usize, 1), merged.steps[0].textures.overrides.len);
+    try testing.expectEqual(@as(?u32, 0), merged.steps[0].textures.overrides[0].image);
+    try testing.expect(merged.steps[0].textures.overrides[0].skip);
+    // Base preset untouched (merge copies).
+    try testing.expectEqual(@as(usize, 2), base.steps.len);
+}
+
+test "newerVersion compares dotted numerics, garbage never wins" {
+    try testing.expect(newerVersion("0.4.0", "0.3.2"));
+    try testing.expect(newerVersion("v0.3.10", "0.3.2"));
+    try testing.expect(newerVersion("1.0.0", "0.99.99"));
+    try testing.expect(!newerVersion("0.3.2", "0.3.2"));
+    try testing.expect(!newerVersion("0.3.2", "0.4.0"));
+    try testing.expect(!newerVersion("0.3.2-dev", "0.3.2"));
+    try testing.expect(!newerVersion("0.3", "0.3.0"));
+    try testing.expect(!newerVersion("garbage", "0.1.0"));
+    try testing.expect(!newerVersion("0.4.0", "garbage"));
+    try testing.expect(!newerVersion("", "0.1.0"));
+}
+
+test "release manifest parses version and per-asset sha256" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const text = try std.fmt.allocPrint(a, "{{\"version\":\"0.4.0\",\"files\":{{\"assetty-linux-x64.tar.gz\":{{\"sha256\":\"{s}\"}}}}}}", .{sha});
+    const rel = try parseReleaseManifest(a, text, "assetty-linux-x64.tar.gz");
+    try testing.expectEqualStrings("0.4.0", rel.version);
+    try testing.expectEqualStrings(sha, rel.sha256);
+    // Asset absent from this release: refused, not a silent mismatch.
+    try testing.expectError(error.BadUpdate, parseReleaseManifest(a, text, "assetty-windows-x64.zip"));
+    // Broken sha: refused at parse time.
+    try testing.expectError(error.BadUpdate, parseReleaseManifest(a, "{\"version\":\"0.4.0\",\"files\":{\"a\":{\"sha256\":\"zz\"}}}", "a"));
+}
+
+test "update asset names match the release workflow" {
+    try testing.expectEqualStrings("assetty-macos-arm64.zip", updateAssetFor("macos", "arm64"));
+    try testing.expectEqualStrings("assetty-windows-x64.zip", updateAssetFor("windows", "x64"));
+    try testing.expectEqualStrings("assetty-linux-x64.tar.gz", updateAssetFor("linux", "x64"));
+    try testing.expectEqualStrings("assetty-linux-arm64.tar.gz", updateAssetFor("linux", "arm64"));
+    try testing.expectEqualStrings("assetty-unknown", updateAssetFor("linux", "riscv64"));
 }
 
 test "batch error entry is a parseable input/error object" {
