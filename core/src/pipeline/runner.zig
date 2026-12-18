@@ -103,6 +103,9 @@ pub const Options = struct {
     /// safe boundary. A single basisu encode already in flight is never
     /// force-stopped; it finishes and the run stops right after.
     cancel: ?*const std.atomic.Value(bool) = null,
+    /// Standalone-image colour-space overrides (ignored by `run`). Defaults
+    /// preserve the filename-based normal-map guess and sRGB colour images.
+    image_overrides: ImageOverrides = .{},
 };
 
 fn isCancelled(opts: Options) bool {
@@ -350,6 +353,123 @@ pub fn run(io: std.Io, a: std.mem.Allocator, in_path: []const u8, opts: Options)
     };
 }
 
+/// Standalone PNG/JPEG/WebP → KTX2, mirroring `run`: read the source, run the
+/// textures encoding (with the preset's first textures step, or defaults),
+/// write `out_path` and report before/after stats. Only the textures step
+/// applies; geometry/animation steps have no meaning for a lone image.
+pub fn runImage(io: std.Io, a: std.mem.Allocator, in_path: []const u8, opts: Options) !Report {
+    const t_start = nowNs(io);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, in_path, a, .limited(parse.max_external_image_bytes)) catch |err| switch (err) {
+        error.StreamTooLong => return error.ResourceTooLarge,
+        else => return err,
+    };
+    const name = try a.dupe(u8, std.fs.path.basename(in_path));
+
+    // Same rule context inputs the textures step sees: slots from the name,
+    // dims from a header probe (decoding itself happens in the encoder).
+    const info = decode.infoFromMemory(bytes);
+    const png_sig = [_]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+    const mime: model.Mime = if (bytes.len >= 8 and std.mem.eql(u8, bytes[0..8], &png_sig))
+        .png
+    else if (bytes.len >= 3 and bytes[0] == 0xFF and bytes[1] == 0xD8 and bytes[2] == 0xFF)
+        .jpeg
+    else if (decode.isWebP(bytes))
+        .webp
+    else
+        .other;
+    const src_img = model.Image{
+        .name = name,
+        .mime = mime,
+        .data = bytes,
+        .uri = name,
+        .width = if (info) |i| i.width else 0,
+        .height = if (info) |i| i.height else 0,
+        .components = if (info) |i| i.components else 0,
+        .has_dims = info != null,
+        .disk_bytes = bytes.len,
+    };
+    const before = try stats.compute(a, .{
+        .images = &.{src_img},
+        .file_size = bytes.len,
+        .bin_size = bytes.len,
+    });
+    notify(opts, "load", 0.0);
+
+    var tex: ?preset.TextureParams = null;
+    for (opts.preset.steps) |step| {
+        switch (step) {
+            .textures => |p| {
+                if (tex == null) tex = p;
+            },
+            else => {},
+        }
+    }
+
+    // Same pool configuration as the glTF sequential textures path: a single
+    // standalone image must behave exactly like a single-image GLB encode.
+    encode_ktx.setMaxThreads(8);
+    const t_step = nowNs(io);
+    const res = try encodeStandaloneImage(a, .{
+        .name = name,
+        .uri = name,
+        .data = bytes,
+    }, tex orelse .{}, opts.preset.target, opts.image_overrides);
+    const t_step_end = nowNs(io);
+    notify(opts, "textures", 0.5);
+
+    const out_img = model.Image{
+        .name = name,
+        .mime = .ktx2,
+        .data = res.ktx2,
+        .uri = name,
+        .width = res.width,
+        .height = res.height,
+        .disk_bytes = res.ktx2.len,
+        .has_dims = true,
+        .has_ktx2 = true,
+        .mip_levels = res.mip_levels,
+        .color_model = res.color_model,
+    };
+    const after = try stats.compute(a, .{
+        .images = &.{out_img},
+        .file_size = res.ktx2.len,
+        .bin_size = res.ktx2.len,
+    });
+
+    if (isCancelled(opts)) return error.Cancelled;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = opts.out_path, .data = res.ktx2 });
+    notify(opts, "write", 1.0);
+    const t_end = nowNs(io);
+
+    const mode: []const u8 = @tagName(res.mode);
+    const steps = try a.alloc(StepStatus, 1);
+    steps[0] = .{
+        .kind = "textures",
+        .applied = true,
+        .note = try std.fmt.allocPrint(a, "{s}: 1 encoded, 0 skipped; {d} -> {d} bytes{s}", .{
+            mode,
+            bytes.len,
+            res.ktx2.len,
+            if (res.normal) " (normal map)" else if (!res.srgb) " (linear)" else "",
+        }),
+        .secs = @floatCast(secsBetween(t_step, t_step_end)),
+    };
+    const detail = try a.alloc(TextureImageOutcome, 1);
+    detail[0] = .{
+        .index = 0,
+        .name = name,
+        .skipped = false,
+        .format = mode,
+    };
+    return .{
+        .steps = steps,
+        .before = before,
+        .after = after,
+        .texture_images = detail,
+        .total_secs = secsBetween(t_start, t_end),
+    };
+}
+
 /// Monotonic wall clock, in nanoseconds (`awake` = excludes system sleep).
 fn nowNs(io: std.Io) i96 {
     return std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
@@ -592,13 +712,36 @@ fn modeForFormat(f: preset.TextureFormat, target: preset.Target) encode_ktx.Mode
     };
 }
 
-fn isNormalName(name: [*c]const u8) bool {
-    const n = name orelse return false;
-    const s = std.mem.span(n);
+/// Shared normal-name guess: case-insensitive "normal" substring, with the
+/// historical 256-byte cap (names longer than that are treated as non-normal).
+fn isNormalText(s: []const u8) bool {
     if (s.len > 256) return false;
     var buf: [256]u8 = undefined;
     const lower = std.ascii.lowerString(buf[0..s.len], s);
     return std.mem.indexOf(u8, lower, "normal") != null;
+}
+
+fn isNormalName(name: [*c]const u8) bool {
+    const n = name orelse return false;
+    return isNormalText(std.mem.span(n));
+}
+
+/// Basisu options from the resolved effective params, shared by the sequential
+/// textures path, the parallel worker path and the standalone-image path.
+/// Downscaling to `max_size` happens before the encode, so the encoder's own
+/// `max_size` stays 0 (`auto_normal` is the name-based normal-map guess).
+fn encodeOpts(eff: EffectiveTex, target: preset.Target, auto_normal: bool, renormalize: bool, srgb_override: ?bool) encode_ktx.Options {
+    const eff_normal: bool = eff.normal_map orelse auto_normal;
+    return .{
+        .mode = modeForFormat(eff.format, target),
+        .quality = eff.quality,
+        .rdo_lambda = eff.rdo_lambda,
+        .normal_map = if (eff.normal_map) |o| o else (auto_normal and renormalize),
+        .generate_mips = eff.generate_mips,
+        .max_size = 0, // already downscaled by the caller
+        .srgb = eff.srgb orelse srgb_override orelse !eff_normal,
+        .supercompression = eff.supercompression,
+    };
 }
 
 fn embeddedImageBytes(data: *c.cgltf_data, im: *const c.cgltf_image) ?[]const u8 {
@@ -760,17 +903,12 @@ const ImageJob = struct {
     /// Transcode from KTX2 instead of decoding png/jpeg/webp.
     is_ktx2: bool = false,
     reencode: bool = false,
-    mode: encode_ktx.Mode,
-    quality: u8,
+    /// Downscale target, applied before the encode.
     max_size: u32,
-    generate_mips: bool,
-    /// Value for the encode call's `normal_map` (override or auto path).
-    normal_map: bool,
-    srgb: bool,
+    /// Resolved basisu options (with max_size cleared: downscale already ran).
+    opts: encode_ktx.Options,
     /// Effective normal flag, for the buffer-view bookkeeping.
     normal: bool,
-    rdo_lambda: f32,
-    supercompression: encode_ktx.Supercompression,
 };
 
 const EncOutcome = struct {
@@ -822,19 +960,101 @@ fn encodeOneJob(scratch: std.mem.Allocator, job: ImageJob) EncOutcome {
         h = fit.h;
     }
 
-    const out = encode_ktx.encode(scratch, px, w, h, .{
-        .mode = job.mode,
-        .quality = job.quality,
-        .rdo_lambda = job.rdo_lambda,
-        .normal_map = job.normal_map,
-        .generate_mips = job.generate_mips,
-        .max_size = 0, // already downscaled
-        .srgb = job.srgb,
-        .supercompression = job.supercompression,
-    }) catch |err| return .{ .err = err };
+    const out = encode_ktx.encode(scratch, px, w, h, job.opts) catch |err| return .{ .err = err };
 
     const owned = std.heap.c_allocator.dupe(u8, out.ktx2) catch return .{ .err = error.OutOfMemory };
     return .{ .ktx2 = owned, .src_bytes = job.bytes.len };
+}
+
+/// One standalone (non-glTF) image: the basename doubles as name/uri so rules
+/// and overrides match the same way they do for embedded images.
+pub const ImageSource = struct {
+    name: ?[]const u8 = null,
+    uri: ?[]const u8 = null,
+    data: []const u8,
+};
+
+/// Explicit colour-space control from the CLI. `srgb` and `normal_map` replace
+/// the filename guess; null fields keep the default behaviour. Preset rules
+/// and overrides that set these fields still win over these values.
+pub const ImageOverrides = struct {
+    srgb: ?bool = null,
+    normal_map: ?bool = null,
+};
+
+/// Result of `encodeStandaloneImage`. KTX2 bytes are owned by the caller's
+/// allocator (an arena is the natural fit, as in `run`); the rest describes
+/// both the decoded source and the encoded output for the report/stats.
+pub const StandaloneResult = struct {
+    ktx2: []u8,
+    src_width: u32,
+    src_height: u32,
+    width: u32,
+    height: u32,
+    mip_levels: u32,
+    /// Effective payload mode, used for the report's format and step note.
+    mode: encode_ktx.Mode,
+    /// KHR_DF color model: 163 ETC1S, 166 UASTC.
+    color_model: u8,
+    srgb: bool,
+    normal: bool,
+};
+
+/// Decode -> (downscale) -> basisu KTX2 for a single standalone image, using
+/// the same effective-param resolution and options as the textures step.
+/// Rules see the decoded dimensions (so min_side/max_side match) and a slot
+/// bit derived from the name ("normal" ⇒ normal, else base_color); a resolved
+/// `skip` fails with `error.ImageSkipped` so no non-KTX2 bytes get a .ktx2 name.
+pub fn encodeStandaloneImage(
+    a: std.mem.Allocator,
+    src: ImageSource,
+    tex: preset.TextureParams,
+    target: preset.Target,
+    overrides: ImageOverrides,
+) !StandaloneResult {
+    var dec = decode.decodeRgba(a, src.data) orelse return error.UndecodableImage;
+    defer dec.deinit(a);
+
+    // Explicit flags replace the filename guess; preset rules/overrides still
+    // win at `resolveTextureFull` and in `encodeOpts` below.
+    const auto_normal = overrides.normal_map orelse if (src.name) |n| isNormalText(n) else false;
+    const slot: model.ImageSlot = if (auto_normal) .normal else .base_color;
+    const eff = resolveTextureFull(tex, 0, src.name, src.uri, .{
+        .slots = @as(u8, 1) << @backingInt(slot),
+        .cutout = false,
+        .min_side = @min(dec.width, dec.height),
+    });
+    if (eff.skip) return error.ImageSkipped;
+
+    const eff_normal: bool = eff.normal_map orelse auto_normal;
+    var px = dec.pixels;
+    var w = dec.width;
+    var h = dec.height;
+    var fitted: ?mips.Scaled = null;
+    defer if (fitted) |f| a.free(f.pixels);
+    if (eff.max_size > 0 and (w > eff.max_size or h > eff.max_size)) {
+        const f = try mips.fitMaxSize(a, px, w, h, eff.max_size);
+        fitted = f;
+        px = f.pixels;
+        w = f.w;
+        h = f.h;
+    }
+
+    // `encode` already parses its own header; its `mip_levels` is the header's
+    // level count, and BasisU KTX2 carries vkFormat=0 with the DFD model below.
+    const out = try encode_ktx.encode(a, px, w, h, encodeOpts(eff, target, auto_normal, tex.normal_maps_renormalize, overrides.srgb));
+    return .{
+        .ktx2 = out.ktx2,
+        .src_width = dec.width,
+        .src_height = dec.height,
+        .width = out.width,
+        .height = out.height,
+        .mip_levels = out.mip_levels,
+        .mode = modeForFormat(eff.format, target),
+        .color_model = formats.dfdColorModel(out.ktx2),
+        .srgb = eff.srgb orelse overrides.srgb orelse !eff_normal,
+        .normal = eff_normal,
+    };
 }
 
 fn workerMain(w: *Worker) void {
@@ -1033,16 +1253,7 @@ fn encodeImagesSequential(
             h = fit.h;
         }
 
-        const out = encode_ktx.encode(a, px, w, h, .{
-            .mode = modeForFormat(eff.format, target),
-            .quality = eff.quality,
-            .rdo_lambda = eff.rdo_lambda,
-            .normal_map = if (eff.normal_map) |o| o else (auto_normal and p.normal_maps_renormalize),
-            .generate_mips = eff.generate_mips,
-            .max_size = 0, // already downscaled
-            .srgb = eff.srgb orelse !eff_normal,
-            .supercompression = eff.supercompression,
-        }) catch {
+        const out = encode_ktx.encode(a, px, w, h, encodeOpts(eff, target, auto_normal, p.normal_maps_renormalize, null)) catch {
             res.skipped += 1;
             try appendDetail(a, details, index, im.name, true, "as-is");
             done += 1;
@@ -1102,15 +1313,9 @@ fn encodeImagesParallel(
             .bytes = bytes,
             .is_ktx2 = is_ktx2,
             .reencode = p.reencode_ktx2,
-            .mode = modeForFormat(eff.format, target),
-            .quality = eff.quality,
             .max_size = eff.max_size,
-            .generate_mips = eff.generate_mips,
-            .normal_map = if (eff.normal_map) |o| o else (auto_normal and p.normal_maps_renormalize),
-            .srgb = eff.srgb orelse !eff_normal,
+            .opts = encodeOpts(eff, target, auto_normal, p.normal_maps_renormalize, null),
             .normal = eff_normal,
-            .rdo_lambda = eff.rdo_lambda,
-            .supercompression = eff.supercompression,
         });
     }
     if (jobs.items.len == 0) {
@@ -2062,4 +2267,204 @@ test "textures e2e: DamagedHelmet uastc plain vs zstd" {
         if (!std.mem.eql(u8, b[0..12], &formats.magic)) continue;
         try testing.expectEqualSlices(u8, b, bz);
     }
+}
+
+fn testFixture(a: std.mem.Allocator, path: []const u8) ![]u8 {
+    return try std.Io.Dir.cwd().readFileAlloc(testing.io, path, a, .limited(1 << 20));
+}
+
+/// KHR_DF transferFunction byte from a KTX2 DFD: 1 = linear, 2 = sRGB
+/// (`KHR_DF_TRANSFER_LINEAR` / `KHR_DF_TRANSFER_SRGB` in khr_df.h).
+fn dfdTransfer(ktx2: []const u8) u8 {
+    if (ktx2.len < 52) return 0;
+    const off = std.mem.readInt(u32, ktx2[48..52], .little);
+    if (off == 0 or off + 16 > ktx2.len) return 0;
+    return ktx2[off + 14];
+}
+
+test "standalone image: PNG uastc and WebP/JPEG etc1s encode to KTX2" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const png = try testFixture(a, "test/fixtures/gltf/box/red.png");
+    const u = try encodeStandaloneImage(a, .{ .name = "red.png", .uri = "red.png", .data = png }, .{ .format = .uastc }, .desktop, .{});
+    const uh = formats.parseHeader(u.ktx2) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 1), uh.width);
+    try testing.expectEqual(@as(u32, 1), uh.height);
+    try testing.expectEqual(@as(u32, 1), u.src_width);
+    try testing.expectEqual(@as(u8, 166), formats.dfdColorModel(u.ktx2));
+    try testing.expectEqualStrings("uastc", @tagName(u.mode));
+    try testing.expect(u.srgb);
+    try testing.expect(!u.normal);
+    const urt = try encode_ktx.decodeToRgba(a, u.ktx2);
+    try testing.expectEqual(@as(u32, 1), urt.width);
+    try testing.expectEqual(@as(u32, 1), urt.height);
+
+    const webp = try testFixture(a, "test/fixtures/webp/alpha_8x8.webp");
+    const e = try encodeStandaloneImage(a, .{ .name = "alpha.webp", .uri = "alpha.webp", .data = webp }, .{ .format = .etc1s }, .web, .{});
+    const eh = formats.parseHeader(e.ktx2) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 8), eh.width);
+    try testing.expectEqual(@as(u32, 8), eh.height);
+    try testing.expect(eh.mip_levels >= 1);
+    try testing.expectEqual(@as(u8, 163), formats.dfdColorModel(e.ktx2));
+    try testing.expectEqualStrings("etc1s", @tagName(e.mode));
+    const ert = try encode_ktx.decodeToRgba(a, e.ktx2);
+    try testing.expectEqual(@as(u32, 8), ert.width);
+    try testing.expectEqual(@as(u32, 8), ert.height);
+
+    // JPEG fixture: 8x8, 288 bytes, decoded to 8-bit RGBA before encoding.
+    const jpg = try testFixture(a, "test/fixtures/gltf/box/red.jpg");
+    const j = try encodeStandaloneImage(a, .{ .name = "red.jpg", .uri = "red.jpg", .data = jpg }, .{ .format = .etc1s }, .web, .{});
+    const jh = formats.parseHeader(j.ktx2) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 8), jh.width);
+    try testing.expectEqual(@as(u32, 8), jh.height);
+    try testing.expectEqual(@as(u8, 163), formats.dfdColorModel(j.ktx2));
+}
+
+test "standalone image: size, mips, zstd, normal name, skip and bad bytes" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const webp = try testFixture(a, "test/fixtures/webp/alpha_8x8.webp");
+    const r = try encodeStandaloneImage(a, .{
+        .name = "wall_normal.webp",
+        .uri = "wall_normal.webp",
+        .data = webp,
+    }, .{
+        .format = .uastc,
+        .max_size = 4,
+        .generate_mips = false,
+        .supercompression = .zstd,
+    }, .desktop, .{});
+    try testing.expectEqual(@as(u32, 8), r.src_width);
+    try testing.expectEqual(@as(u32, 4), r.width);
+    try testing.expectEqual(@as(u32, 4), r.height);
+    const h = formats.parseHeader(r.ktx2) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 4), h.width);
+    try testing.expectEqual(@as(u32, 1), h.mip_levels);
+    try testing.expectEqual(@as(u32, 2), h.supercompression);
+    try testing.expectEqual(@as(u8, 166), formats.dfdColorModel(r.ktx2));
+    try testing.expect(!r.srgb); // "normal" ⇒ linear
+    try testing.expect(r.normal);
+    const rt = try encode_ktx.decodeToRgba(a, r.ktx2);
+    try testing.expectEqual(@as(u32, 4), rt.width);
+    try testing.expectEqual(@as(u32, 4), rt.height);
+
+    // An override that skips the image never yields a mislabelled .ktx2.
+    const ovs = [_]preset.TextureOverride{.{ .name = "wall", .skip = true }};
+    try testing.expectError(error.ImageSkipped, encodeStandaloneImage(a, .{
+        .name = "wall_normal.webp",
+        .data = webp,
+    }, .{ .overrides = &ovs }, .desktop, .{}));
+
+    // Size-bounded rules see the decoded 8x8 dims (unknown dims would not match).
+    const rules = [_]preset.TexRule{.{ .max_side = 16, .skip = true }};
+    try testing.expectError(error.ImageSkipped, encodeStandaloneImage(a, .{
+        .name = "alpha.webp",
+        .data = webp,
+    }, .{ .apply_rules = true, .rules = &rules }, .desktop, .{}));
+
+    try testing.expectError(error.UndecodableImage, encodeStandaloneImage(a, .{
+        .name = "bad.png",
+        .data = "notapng",
+    }, .{}, .desktop, .{}));
+
+    // Same cap as the glTF isNormalName: a >256-byte name is not auto-normal.
+    const long_name = try a.alloc(u8, 260 + "_normal.png".len);
+    @memset(long_name, 'x');
+    @memcpy(long_name[260..], "_normal.png");
+    const l = try encodeStandaloneImage(a, .{ .name = long_name, .data = webp }, .{}, .desktop, .{});
+    try testing.expect(l.srgb);
+    try testing.expect(!l.normal);
+}
+
+test "standalone image overrides replace the filename colour-space guess" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const webp = try testFixture(a, "test/fixtures/webp/alpha_8x8.webp");
+    const normal_named = "rock_normal.webp";
+    const colour_named = "rock.webp";
+
+    // Default: name decides.
+    const d1 = try encodeStandaloneImage(a, .{ .name = normal_named, .data = webp }, .{}, .desktop, .{});
+    try testing.expect(!d1.srgb);
+    try testing.expect(d1.normal);
+    try testing.expectEqual(@as(u8, 1), dfdTransfer(d1.ktx2)); // linear
+    const d2 = try encodeStandaloneImage(a, .{ .name = colour_named, .data = webp }, .{}, .desktop, .{});
+    try testing.expect(d2.srgb);
+    try testing.expect(!d2.normal);
+    try testing.expectEqual(@as(u8, 2), dfdTransfer(d2.ktx2)); // sRGB
+
+    // --linear: linear non-colour data, not a normal map.
+    const lin = try encodeStandaloneImage(a, .{ .name = normal_named, .data = webp }, .{}, .desktop, .{ .srgb = false, .normal_map = false });
+    try testing.expect(!lin.srgb);
+    try testing.expect(!lin.normal);
+    try testing.expectEqual(@as(u8, 1), dfdTransfer(lin.ktx2));
+
+    // --normal-map: normal map even on a colour-named file.
+    const nm = try encodeStandaloneImage(a, .{ .name = colour_named, .data = webp }, .{}, .desktop, .{ .normal_map = true });
+    try testing.expect(!nm.srgb);
+    try testing.expect(nm.normal);
+    try testing.expectEqual(@as(u8, 1), dfdTransfer(nm.ktx2));
+
+    // Both: normal-map wins (srgb falls out of !eff_normal).
+    const both = try encodeStandaloneImage(a, .{ .name = colour_named, .data = webp }, .{}, .desktop, .{ .srgb = false, .normal_map = true });
+    try testing.expect(!both.srgb);
+    try testing.expect(both.normal);
+    try testing.expectEqual(@as(u8, 1), dfdTransfer(both.ktx2));
+
+    // Preset rules with srgb/normal_map still win over explicit flags.
+    const rules = [_]preset.TexRule{.{ .name = "rock", .srgb = true, .normal_map = true }};
+    const ruled = try encodeStandaloneImage(a, .{ .name = colour_named, .data = webp }, .{
+        .apply_rules = true,
+        .rules = &rules,
+    }, .desktop, .{ .srgb = false, .normal_map = false });
+    try testing.expect(ruled.srgb);
+    try testing.expect(ruled.normal);
+    // The rule's normal_map also wins inside basisu: linear DFD transfer.
+    try testing.expectEqual(@as(u8, 1), dfdTransfer(ruled.ktx2));
+}
+
+test "runImage writes KTX2 and reports one textures step with image stats" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/alpha.ktx2", .{tmp.sub_path});
+
+    const rep = try runImage(testing.io, a, "test/fixtures/webp/alpha_8x8.webp", .{
+        .preset = .{ .name = "images", .target = .desktop, .steps = &.{} },
+        .out_path = out_path,
+    });
+    try testing.expectEqual(@as(usize, 1), rep.steps.len);
+    try testing.expectEqualStrings("textures", rep.steps[0].kind);
+    try testing.expect(rep.steps[0].applied);
+    try testing.expect(std.mem.indexOf(u8, rep.steps[0].note, "uastc: 1 encoded, 0 skipped; ") != null);
+    try testing.expectEqual(@as(usize, 1), rep.texture_images.len);
+    try testing.expectEqual(@as(u32, 0), rep.texture_images[0].index);
+    try testing.expectEqualStrings("alpha_8x8.webp", rep.texture_images[0].name.?);
+    try testing.expect(!rep.texture_images[0].skipped);
+    try testing.expectEqualStrings("uastc", rep.texture_images[0].format);
+
+    // Geometry fields stay zero; both sides carry exactly one image row.
+    try testing.expectEqual(@as(u64, 0), rep.before.triangles);
+    try testing.expectEqual(@as(u64, 0), rep.after.vertices);
+    try testing.expectEqual(@as(usize, 1), rep.before.image_stats.len);
+    try testing.expectEqual(@as(usize, 1), rep.after.image_stats.len);
+    try testing.expect(rep.before.disk_total > 0);
+    try testing.expect(rep.after.disk_total > 0);
+    try testing.expect(rep.before.image_stats[0].vram > 0);
+    try testing.expect(rep.after.image_stats[0].has_mips);
+    try testing.expectEqual(@as(u32, 8), rep.after.image_stats[0].width);
+
+    const written = try std.Io.Dir.cwd().readFileAlloc(testing.io, out_path, a, .limited(1 << 20));
+    const h = formats.parseHeader(written) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 8), h.width);
+    try testing.expectEqual(@as(u32, 8), h.height);
 }

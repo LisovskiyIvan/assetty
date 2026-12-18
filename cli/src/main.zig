@@ -14,10 +14,14 @@ const usage =
     \\  assetty presets
     \\  assetty update [--check] [--json] [--feed <url|path>]
     \\      check GitHub releases for a newer version; without --check also download it, verify the signed manifest + archive sha256, and replace this binary
-    \\  assetty optimize <file.glb|gltf> --preset <name|path.zon|path.json> [-o <out.glb>] [--report <r.json>] [--strip-animations]
-    \\  assetty optimize <a.glb|gltf> <b.glb|gltf> ... --preset <name|path.zon|path.json> [--out-dir <dir>] [--report <r.json>] [--strip-animations]
-    \\  assetty optimize <file.glb|gltf> [step flags...] [-o <out.glb>] [--report <r.json>]
+    \\  assetty optimize <file.glb|gltf|png|jpg|webp> --preset <name|path.zon|path.json> [-o <out>] [--report <r.json>] [--strip-animations]
+    \\  assetty optimize <a.glb|gltf|png|jpg|webp> <b...> ... --preset <name|path.zon|path.json> [--out-dir <dir>] [--report <r.json>] [--strip-animations]
+    \\  assetty optimize <file.glb|gltf|png|jpg|webp> [step flags...] [-o <out>] [--report <r.json>]
+    \\      images (.png/.jpg/.jpeg/.webp) run the textures step only → <stem>.ktx2
+    \\      e.g.: assetty optimize texture.png --textures uastc -o texture.ktx2
     \\      e.g.: --textures etc1s --quality 128 --max-size 1024 --quantize --meshopt
+    \\      image-only: --linear (non-colour data), --normal-map (both support --no-/=false);
+    \\      default: "normal" in the name ⇒ linear normal map, else sRGB; e.g. assetty optimize in.webp --linear
     \\      flags-only runs exactly the named steps; with --preset they patch/add/remove steps.
     \\      --prune/--no-prune --dedup --weld[TOL] --join --textures[FMT] --quantize
     \\      --simplify[RATIO] --compress --animops --target <mobile|desktop|web>
@@ -26,8 +30,9 @@ const usage =
     \\      --anim-epsilon --skip-texture <name|#idx> --strip-animations ... (see README)
     \\
     \\Batch: multiple inputs are processed one by one from their sources into
-    \\--out-dir (default: each input's own directory) as <stem>.opt.glb; an
-    \\output equal to its input is refused. -o/--out is single-input only.
+    \\--out-dir (default: each input's own directory) as <stem>.opt.glb, or
+    \\<stem>.ktx2 for images; an output equal to its input is refused.
+    \\-o/--out is single-input only.
     \\--report with one input writes that file's report object; with several it
     \\writes {"count","succeeded","failed","total_secs","files":[...]} where each
     \\entry is a report object or {"input","error"}. Failures never stop the
@@ -93,12 +98,96 @@ pub fn run(init: std.process.Init) !u8 {
 fn reportLoadErr(cmd: []const u8, path: []const u8, err: anyerror) void {
     switch (err) {
         error.FileNotFound => std.debug.print("{s}: no such file: {s}\n", .{ cmd, path }),
+        error.IsDir => std.debug.print("{s}: {s}: is a directory\n", .{ cmd, path }),
         error.AccessDenied, error.PermissionDenied => std.debug.print("{s}: permission denied: {s}\n", .{ cmd, path }),
         error.NotGltf, error.InvalidGlb => std.debug.print("{s}: not a glTF/GLB file: {s}\n", .{ cmd, path }),
         error.InvalidData => std.debug.print("{s}: external resource missing or unreadable (is the .bin/image next to the .gltf?): {s}\n", .{ cmd, path }),
         error.ResourceTooLarge => std.debug.print("{s}: resource too large: {s}\n", .{ cmd, path }),
         else => std.debug.print("{s}: {s}: {s}\n", .{ cmd, path, @errorName(err) }),
     }
+}
+
+/// Image-specific optimize failures get their own wording; glTF inputs keep
+/// the shared loader diagnostics, including its "resource too large" style.
+fn reportOptimizeErr(path: []const u8, err: anyerror, image: bool) void {
+    if (!image) {
+        reportLoadErr("optimize", path, err);
+        return;
+    }
+    switch (err) {
+        error.UndecodableImage => std.debug.print("optimize: {s}: cannot decode image\n", .{path}),
+        error.ImageSkipped => std.debug.print("optimize: {s}: image skipped by override, nothing written\n", .{path}),
+        error.ResourceTooLarge => std.debug.print("optimize: {s}: image too large (limit is {d} MiB)\n", .{ path, core.parse.max_external_image_bytes / (1024 * 1024) }),
+        else => reportLoadErr("optimize", path, err),
+    }
+}
+
+/// Standalone image inputs: PNG/JPEG/WebP (case-insensitive). A dotfile such
+/// as ".webp" has no extension by `std.fs.path.extension`, so use its whole
+/// basename as the extension candidate.
+fn isImagePath(path: []const u8) bool {
+    const base = std.fs.path.basename(path);
+    const found = std.fs.path.extension(base);
+    const ext = if (found.len == 0 and base.len > 1 and base[0] == '.') base else found;
+    if (ext.len < 2) return false;
+    const e = ext[1..];
+    return std.ascii.eqlIgnoreCase(e, "png") or
+        std.ascii.eqlIgnoreCase(e, "jpg") or
+        std.ascii.eqlIgnoreCase(e, "jpeg") or
+        std.ascii.eqlIgnoreCase(e, "webp");
+}
+
+/// Failures from writing the output are attributed to the output path, but
+/// only when the input is still readable - an unreadable input failed earlier
+/// and keeps its own "permission denied" wording.
+fn reportRunErr(io: std.Io, in_path: []const u8, out_path: []const u8, err: anyerror, image: bool) void {
+    const write_kind = switch (err) {
+        error.AccessDenied, error.PermissionDenied, error.NoSpaceLeft, error.DiskQuota, error.ReadOnlyFileSystem, error.IsDir, error.NotDir => true,
+        else => false,
+    };
+    if (write_kind) {
+        const file = std.Io.Dir.cwd().openFile(io, in_path, .{}) catch {
+            reportOptimizeErr(in_path, err, image);
+            return;
+        };
+        file.close(io);
+        std.debug.print("optimize: cannot write output {s}: {s}\n", .{ out_path, @errorName(err) });
+        return;
+    }
+    reportOptimizeErr(in_path, err, image);
+}
+
+const ImageFlagName = enum { linear, normal_map };
+const ImageFlag = struct {
+    name: ImageFlagName,
+    negate: bool,
+    inline_val: ?[]const u8,
+};
+
+/// Exact-name gate for the image-only switches. Null for everything else (so
+/// --normal-maps-renormalize* keeps going to the step-flag parser). Invalid
+/// inline values are left to `boolFlagValue` to reject.
+fn parseImageFlag(arg: []const u8) ?ImageFlag {
+    const eq_at = std.mem.indexOfScalar(u8, arg, '=');
+    const name = if (eq_at) |p| arg[0..p] else arg;
+    const inline_val: ?[]const u8 = if (eq_at) |p| arg[p + 1 ..] else null;
+    if (std.mem.eql(u8, name, "--linear"))
+        return .{ .name = .linear, .negate = false, .inline_val = inline_val };
+    if (std.mem.eql(u8, name, "--no-linear"))
+        return .{ .name = .linear, .negate = true, .inline_val = inline_val };
+    if (std.mem.eql(u8, name, "--normal-map"))
+        return .{ .name = .normal_map, .negate = false, .inline_val = inline_val };
+    if (std.mem.eql(u8, name, "--no-normal-map"))
+        return .{ .name = .normal_map, .negate = true, .inline_val = inline_val };
+    return null;
+}
+
+/// --linear/--normal-map only describe standalone images; a single glTF input
+/// in the batch makes them meaningless, so reject the whole command.
+fn imageFlagsAllowed(inputs: []const []const u8, linear: bool, normal_map: bool) bool {
+    if (!linear and !normal_map) return true;
+    for (inputs) |p| if (!isImagePath(p)) return false;
+    return true;
 }
 
 const Cmd = enum { info, textures, presets, optimize, update, version, help, unknown };
@@ -733,10 +822,12 @@ fn printOptimizeHuman(
     p: core.preset.Preset,
     rep: core.runner.Report,
 ) !void {
+    // Report the steps that actually ran, not the preset's declared list:
+    // standalone images execute only the textures step.
     try w.print("preset \"{s}\" target={s} steps={d}\n", .{
         p.name,
         @tagName(p.target),
-        p.steps.len,
+        rep.steps.len,
     });
     for (rep.steps) |st| {
         if (st.applied) {
@@ -795,19 +886,89 @@ fn renderErrorEntry(a: std.mem.Allocator, file_path: []const u8, err_name: []con
     return aw.toOwnedSlice();
 }
 
-/// `<stem>.opt.glb` inside `out_dir` (or the input's own directory when null).
+/// Image-only output stem shared by single and batch naming. Dotfiles (".png")
+/// have no real stem — fall back to "model" as the batch path always did. glTF
+/// keeps its own pre-existing single/batch naming, untouched by this helper.
+fn outStem(base: []const u8) []const u8 {
+    const stem = std.fs.path.stem(base);
+    if (stem.len == 0 or (base.len > 0 and base[0] == '.' and std.mem.eql(u8, stem, base))) return "model";
+    return stem;
+}
+
+/// Default single-input output: `<stem>.ktx2` for images, `<stem>.opt.glb`
+/// for glTF, both in the current directory.
+fn defaultOutPath(a: std.mem.Allocator, file_path: []const u8) ![]u8 {
+    const base = std.fs.path.basename(file_path);
+    const image = isImagePath(file_path);
+    const ext = std.fs.path.extension(base);
+    const stem = if (image)
+        outStem(base)
+    else if (ext.len > 0)
+        base[0 .. base.len - ext.len]
+    else
+        base;
+    const suffix: []const u8 = if (image) ".ktx2" else ".opt.glb";
+    return std.fmt.allocPrint(a, "{s}{s}", .{ stem, suffix });
+}
+
+/// `<stem>.opt.glb` (or `<stem>.ktx2` for images) inside `out_dir` (or the
+/// input's own directory when null).
 fn batchOutPath(a: std.mem.Allocator, input: []const u8, out_dir: ?[]const u8) ![]u8 {
     const base = std.fs.path.basename(input);
-    const stem = std.fs.path.stem(base);
-    // Dotfiles (".glb") have no real stem — fall back like an empty one.
-    const clean: []const u8 = if (stem.len == 0 or (base.len > 0 and base[0] == '.' and std.mem.eql(u8, stem, base)))
-        "model"
-    else
-        stem;
-    if (out_dir) |d| return std.fmt.allocPrint(a, "{s}/{s}.opt.glb", .{ d, clean });
+    const clean = outStem(base);
+    const suffix: []const u8 = if (isImagePath(input)) ".ktx2" else ".opt.glb";
+    if (out_dir) |d| return std.fmt.allocPrint(a, "{s}/{s}{s}", .{ d, clean, suffix });
     const dir = std.fs.path.dirname(input);
-    if (dir == null or dir.?.len == 0) return std.fmt.allocPrint(a, "{s}.opt.glb", .{clean});
-    return std.fmt.allocPrint(a, "{s}/{s}.opt.glb", .{ dir.?, clean });
+    if (dir == null or dir.?.len == 0) return std.fmt.allocPrint(a, "{s}{s}", .{ clean, suffix });
+    return std.fmt.allocPrint(a, "{s}/{s}{s}", .{ dir.?, clean, suffix });
+}
+
+/// Two image inputs mapping to one output path: the later one would silently
+/// overwrite the earlier one. glTF inputs are ignored (their batch behaviour
+/// is unchanged). Comparison is on canonical paths so `a.png` and `./a.png`
+/// collide; the reported path and input names stay as the user typed them.
+/// macOS/Windows have case-insensitive filesystems, so compare ignoring case
+/// there.
+const ImageOutputCollision = struct {
+    out_path: []const u8,
+    first: []const u8,
+    second: []const u8,
+};
+
+fn findImageOutputCollision(a: std.mem.Allocator, inputs: []const []const u8, out_dir: ?[]const u8) !?ImageOutputCollision {
+    const ImageOut = struct {
+        input: []const u8,
+        out_path: []const u8,
+        canonical: []const u8,
+    };
+    // One path computation per image input, not per pair: a long batch used to
+    // allocate O(n^2) paths/canonical strings in the arena before reporting.
+    var image_outs: std.ArrayList(ImageOut) = .empty;
+    for (inputs) |inp| {
+        if (!isImagePath(inp)) continue;
+        const out = try batchOutPath(a, inp, out_dir);
+        try image_outs.append(a, .{
+            .input = inp,
+            .out_path = out,
+            .canonical = try std.fs.path.resolve(a, &.{out}),
+        });
+    }
+    const eql = struct {
+        fn call(x: []const u8, y: []const u8) bool {
+            return switch (builtin.os.tag) {
+                .macos, .windows => std.ascii.eqlIgnoreCase(x, y),
+                else => std.mem.eql(u8, x, y),
+            };
+        }
+    }.call;
+    for (image_outs.items, 0..) |cur, i| {
+        for (image_outs.items[0..i]) |prev| {
+            if (eql(cur.canonical, prev.canonical)) {
+                return .{ .out_path = cur.out_path, .first = prev.input, .second = cur.input };
+            }
+        }
+    }
+    return null;
 }
 
 /// Tri-state for one pipeline step as named by optimize flags:
@@ -1922,6 +2083,8 @@ fn cmdOptimize(init: std.process.Init, args: []const []const u8) !u8 {
     var out_arg: ?[]const u8 = null;
     var out_dir_arg: ?[]const u8 = null;
     var report_arg: ?[]const u8 = null;
+    var linear = false;
+    var normal_map = false;
     var patch: FlagPatch = .{};
     defer patch.skip_textures.deinit(gpa);
 
@@ -1964,6 +2127,16 @@ fn cmdOptimize(init: std.process.Init, args: []const []const u8) !u8 {
             report_arg = args[i];
         } else if (std.mem.startsWith(u8, a, "--report=")) {
             report_arg = a["--report=".len..];
+        } else if (parseImageFlag(a)) |f| {
+            // Image-only colour-space switches: bool conventions match the
+            // step flags (bare, --no-x, --x=true/false) but imply no step.
+            const eq_at = std.mem.indexOfScalar(u8, a, '=');
+            const name = if (eq_at) |p| a[0..p] else a;
+            const value = boolFlagValue(name, f.inline_val, f.negate) catch return 2;
+            switch (f.name) {
+                .linear => linear = value,
+                .normal_map => normal_map = value,
+            }
         } else if (std.mem.startsWith(u8, a, "--")) {
             const eq_at = std.mem.indexOfScalar(u8, a, '=');
             const name = if (eq_at) |p| a[0..p] else a;
@@ -1981,16 +2154,66 @@ fn cmdOptimize(init: std.process.Init, args: []const []const u8) !u8 {
     }
 
     if (inputs.items.len == 0) {
-        std.debug.print("optimize: missing <file.glb|gltf>\n", .{});
+        std.debug.print("optimize: missing <file.glb|gltf|png|jpg|jpeg|webp>\n", .{});
         return 2;
     }
     if (inputs.items.len > 1 and out_arg != null) {
         std.debug.print("optimize: -o/--out takes a single input; use --out-dir for batch\n", .{});
         return 2;
     }
+    // Images alone have an implicit textures step (with defaults), so the
+    // missing-steps error below must not fire. A mixed batch still needs steps.
+    var all_images = true;
+    for (inputs.items) |ip| {
+        if (!isImagePath(ip)) {
+            all_images = false;
+            break;
+        }
+    }
+    if (!imageFlagsAllowed(inputs.items, linear, normal_map)) {
+        std.debug.print("optimize: --linear/--normal-map apply to image inputs only\n", .{});
+        return 2;
+    }
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
+
+    // Batch validation before any file work: two images with one output path
+    // would silently overwrite each other. No out dir, report or output file.
+    if (inputs.items.len > 1) {
+        if (try findImageOutputCollision(a, inputs.items, out_dir_arg)) |col| {
+            std.debug.print("optimize: image inputs collide on output {s}: {s}, {s}\n", .{ col.out_path, col.first, col.second });
+            return 2;
+        }
+    }
+    // Single input: check the output's parent before loading the input, so a
+    // missing directory is not reported as a problem with the source file.
+    if (inputs.items.len == 1) {
+        const out_path = out_arg orelse try defaultOutPath(a, inputs.items[0]);
+        const out_dir = std.fs.path.dirname(out_path) orelse ".";
+        if (std.Io.Dir.cwd().statFile(io, out_dir, .{})) |st| {
+            if (st.kind != .directory) {
+                std.debug.print("optimize: output directory is not a directory: {s}\n", .{out_dir});
+                return 2;
+            }
+        } else |err| switch (err) {
+            error.FileNotFound => {
+                std.debug.print("optimize: output directory does not exist: {s}\n", .{out_dir});
+                return 2;
+            },
+            error.NotDir => {
+                std.debug.print("optimize: output directory is not a directory: {s}\n", .{out_dir});
+                return 2;
+            },
+            else => {}, // other stat failures: let the write surface the real error
+        }
+        if (std.Io.Dir.cwd().statFile(io, out_path, .{})) |st| {
+            if (st.kind == .directory) {
+                std.debug.print("optimize: output path is a directory: {s}\n", .{out_path});
+                return 2;
+            }
+        } else |_| {} // not found (normal) or unstatable: the write decides
+    }
 
     // Base preset: --preset if given; else a flags-only pipeline built from
     // exactly the steps the flags named (struct defaults + patches); else a
@@ -2020,25 +2243,35 @@ fn cmdOptimize(init: std.process.Init, args: []const []const u8) !u8 {
         };
     } else if (patch.target) |t| blk: {
         break :blk core.preset.platformDefaults(t);
+    } else if (all_images) blk: {
+        // A lone image still has one step: textures with struct defaults.
+        break :blk core.preset.Preset{ .name = "images", .target = .desktop, .steps = &.{.{ .textures = .{} }} };
     } else {
         std.debug.print("optimize: missing --preset <name|path.zon|path.json> or step flags (e.g. --textures etc1s --quantize)\n", .{});
         return 2;
     };
 
     const p = try mergeStepFlags(a, base, &patch);
-    if (p.steps.len == 0) {
+    if (p.steps.len == 0 and !all_images) {
         std.debug.print("optimize: no steps selected (pass --preset or step flags like --prune --textures --quantize)\n", .{});
         return 2;
     }
 
+    // Explicit flags replace the filename guess; --normal-map wins if both.
+    const image_overrides: core.runner.ImageOverrides = if (normal_map)
+        .{ .normal_map = true }
+    else if (linear)
+        .{ .srgb = false, .normal_map = false }
+    else
+        .{};
     if (inputs.items.len == 1) {
-        return runSingle(init, a, inputs.items[0], out_arg, report_arg, p);
+        return runSingle(init, a, inputs.items[0], out_arg, report_arg, p, image_overrides);
     }
-    return runBatch(init, a, inputs.items, out_dir_arg, report_arg, p);
+    return runBatch(init, a, inputs.items, out_dir_arg, report_arg, p, image_overrides);
 }
 
-/// One file: the historical behavior. `out_override` is `-o/--out`, else
-/// `<stem>.opt.glb` in the working directory.
+/// One file: the historical behaviour for glTF (`<stem>.opt.glb`), and the
+/// image path (`<stem>.ktx2`). `out_override` is `-o/--out`, used verbatim.
 fn runSingle(
     init: std.process.Init,
     a: std.mem.Allocator,
@@ -2046,24 +2279,22 @@ fn runSingle(
     out_override: ?[]const u8,
     report_arg: ?[]const u8,
     p: core.preset.Preset,
+    image_overrides: core.runner.ImageOverrides,
 ) !u8 {
     const io = init.io;
-    const out_path = out_override orelse blk: {
-        const base = std.fs.path.basename(file_path);
-        const ext = std.fs.path.extension(base);
-        const stem = if (ext.len > 0) base[0 .. base.len - ext.len] else base;
-        break :blk try std.fmt.allocPrint(a, "{s}.opt.glb", .{stem});
-    };
+    const image = isImagePath(file_path);
+    const out_path = out_override orelse try defaultOutPath(a, file_path);
     if (std.mem.eql(u8, out_path, file_path)) {
         std.debug.print("optimize: refusing to overwrite input {s}\n", .{file_path});
         return 2;
     }
 
-    const rep = core.runner.run(io, a, file_path, .{
-        .preset = p,
-        .out_path = out_path,
-    }) catch |err| {
-        reportLoadErr("optimize", file_path, err);
+    const opts: core.runner.Options = .{ .preset = p, .out_path = out_path, .image_overrides = image_overrides };
+    const rep = (if (image)
+        core.runner.runImage(io, a, file_path, opts)
+    else
+        core.runner.run(io, a, file_path, opts)) catch |err| {
+        reportRunErr(io, file_path, out_path, err, image);
         return 2;
     };
 
@@ -2097,8 +2328,9 @@ fn warnFailedSteps(file_path: []const u8, rep: core.runner.Report) void {
 }
 
 /// Many files: each runs from its own source into `--out-dir` (or the input's
-/// directory) as `<stem>.opt.glb`. Failures are collected and reported, the
-/// rest of the batch still runs; the exit code is 0 only when all succeed.
+/// directory) as `<stem>.opt.glb` (`<stem>.ktx2` for images). Failures are
+/// collected and reported, the rest of the batch still runs; the exit code is
+/// 0 only when all succeed.
 fn runBatch(
     init: std.process.Init,
     a: std.mem.Allocator,
@@ -2106,6 +2338,7 @@ fn runBatch(
     out_dir_arg: ?[]const u8,
     report_arg: ?[]const u8,
     p: core.preset.Preset,
+    image_overrides: core.runner.ImageOverrides,
 ) !u8 {
     const io = init.io;
     if (out_dir_arg) |d| {
@@ -2137,11 +2370,13 @@ fn runBatch(
             failed += 1;
             continue;
         }
-        const rep = core.runner.run(io, a, file_path, .{
-            .preset = p,
-            .out_path = out_path,
-        }) catch |err| {
-            reportLoadErr("optimize", file_path, err);
+        const image = isImagePath(file_path);
+        const opts: core.runner.Options = .{ .preset = p, .out_path = out_path, .image_overrides = image_overrides };
+        const rep = (if (image)
+            core.runner.runImage(io, a, file_path, opts)
+        else
+            core.runner.run(io, a, file_path, opts)) catch |err| {
+            reportRunErr(io, file_path, out_path, err, image);
             try entries.append(a, try renderErrorEntry(a, file_path, @errorName(err)));
             failed += 1;
             continue;
@@ -2196,6 +2431,128 @@ test "batch out path uses the input dir and the .opt stem" {
     try testing.expectEqualStrings("box.opt.glb", try batchOutPath(a, "box.glb", null));
     try testing.expectEqualStrings("/tmp/batch/box.opt.glb", try batchOutPath(a, "models/box.glb", "/tmp/batch"));
     try testing.expectEqualStrings("model.opt.glb", try batchOutPath(a, ".glb", null));
+}
+
+test "image batch out path uses the .ktx2 stem" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expectEqualStrings("icons/atlas.ktx2", try batchOutPath(a, "icons/atlas.png", null));
+    try testing.expectEqualStrings("/tmp/batch/atlas.ktx2", try batchOutPath(a, "icons/atlas.PNG", "/tmp/batch"));
+    try testing.expectEqualStrings("/tmp/batch/a.ktx2", try batchOutPath(a, "a.jpeg", "/tmp/batch"));
+    try testing.expectEqualStrings("model.ktx2", try batchOutPath(a, ".webp", null));
+    // Single mode uses the same stem for images (glTF naming stays untouched).
+    try testing.expectEqualStrings("model", outStem(".webp"));
+    try testing.expectEqualStrings("atlas", outStem("atlas.png"));
+    // glTF inputs keep the old naming.
+    try testing.expectEqualStrings("icons/atlas.opt.glb", try batchOutPath(a, "icons/atlas.gltf", null));
+}
+
+test "parseImageFlag matches exact image switch names only" {
+    const cases = [_]struct { arg: []const u8, name: ImageFlagName, negate: bool, inline_val: ?[]const u8 }{
+        .{ .arg = "--linear", .name = .linear, .negate = false, .inline_val = null },
+        .{ .arg = "--linear=true", .name = .linear, .negate = false, .inline_val = "true" },
+        .{ .arg = "--linear=false", .name = .linear, .negate = false, .inline_val = "false" },
+        .{ .arg = "--no-linear", .name = .linear, .negate = true, .inline_val = null },
+        .{ .arg = "--normal-map", .name = .normal_map, .negate = false, .inline_val = null },
+        .{ .arg = "--normal-map=true", .name = .normal_map, .negate = false, .inline_val = "true" },
+        .{ .arg = "--no-normal-map=false", .name = .normal_map, .negate = true, .inline_val = "false" },
+    };
+    for (cases) |c| {
+        const f = parseImageFlag(c.arg) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(c.name, f.name);
+        try testing.expectEqual(c.negate, f.negate);
+        try testing.expectEqual(c.inline_val, f.inline_val);
+    }
+    try testing.expect(parseImageFlag("--linearx") == null);
+    try testing.expect(parseImageFlag("--normal-maps-renormalize") == null);
+    try testing.expect(parseImageFlag("--no-normal-maps-renormalize") == null);
+    // Bad inline values reach the shared bool parser, which rejects them.
+    const bad = parseImageFlag("--linear=yes").?;
+    try testing.expectEqualStrings("yes", bad.inline_val.?);
+    try testing.expectError(error.BadFlag, boolFlagValue("--linear", bad.inline_val, bad.negate));
+}
+
+test "image-only colour flags reject mixed inputs" {
+    const imgs = [_][]const u8{ "texture.png", "src/in.webp" };
+    try testing.expect(imageFlagsAllowed(&imgs, true, false));
+    try testing.expect(imageFlagsAllowed(&imgs, false, true));
+    try testing.expect(imageFlagsAllowed(&imgs, true, true));
+    try testing.expect(imageFlagsAllowed(&imgs, false, false));
+
+    const mixed = [_][]const u8{ "texture.png", "model.glb" };
+    try testing.expect(!imageFlagsAllowed(&mixed, true, false));
+    try testing.expect(!imageFlagsAllowed(&mixed, false, true));
+    try testing.expect(imageFlagsAllowed(&mixed, false, false));
+}
+
+test "default single output uses the shared image/glTF stems" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expectEqualStrings("atlas.ktx2", try defaultOutPath(a, "icons/atlas.png"));
+    try testing.expectEqualStrings("model.ktx2", try defaultOutPath(a, ".webp"));
+    try testing.expectEqualStrings("box.opt.glb", try defaultOutPath(a, "models/box.glb"));
+}
+
+test "isImagePath recognizes png/jpeg/webp, not glTF or KTX2" {
+    try testing.expect(isImagePath("atlas.png"));
+    try testing.expect(isImagePath("icons/atlas.webp"));
+    try testing.expect(isImagePath("a.jpg"));
+    try testing.expect(isImagePath("a.JPEG"));
+    try testing.expect(isImagePath("/tmp/dir/ATLAS.PNG"));
+    try testing.expect(isImagePath(".webp")); // dotfile: no stem, but still an image
+    try testing.expect(!isImagePath("box.glb"));
+    try testing.expect(!isImagePath("box.gltf"));
+    try testing.expect(!isImagePath("out.ktx2"));
+    try testing.expect(!isImagePath("no-extension"));
+}
+
+test "image batch output collisions are detected, glTF inputs ignored" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Different extensions, same stem in the same dir: one output path.
+    const by_ext = [_][]const u8{ "atlas.png", "atlas.webp" };
+    const c1 = (try findImageOutputCollision(a, &by_ext, "out")).?;
+    try testing.expectEqualStrings("out/atlas.ktx2", c1.out_path);
+    try testing.expectEqualStrings("atlas.png", c1.first);
+    try testing.expectEqualStrings("atlas.webp", c1.second);
+
+    // Different source dirs collapse under --out-dir.
+    const by_dir = [_][]const u8{ "a/atlas.png", "b/atlas.png" };
+    try testing.expectEqualStrings("out/atlas.ktx2", (try findImageOutputCollision(a, &by_dir, "out")).?.out_path);
+
+    // Canonical comparison: "./x" is the same path as "x" (with or without
+    // --out-dir), so the second input would otherwise overwrite the first.
+    const dot = [_][]const u8{ "atlas.png", "./atlas.png" };
+    try testing.expectEqualStrings("atlas.ktx2", (try findImageOutputCollision(a, &dot, null)).?.out_path);
+    const dot_dir = [_][]const u8{ "src/a.png", "./src/a.png" };
+    try testing.expect(try findImageOutputCollision(a, &dot_dir, null) != null);
+    try testing.expect(try findImageOutputCollision(a, &dot, "out") != null);
+
+    // Without --out-dir genuinely different source dirs stay distinct.
+    try testing.expect(try findImageOutputCollision(a, &by_dir, null) == null);
+
+    const distinct = [_][]const u8{ "atlas.png", "atlas16.png" };
+    try testing.expect(try findImageOutputCollision(a, &distinct, "out") == null);
+
+    // glTF batch naming is untouched, alone or mixed with images.
+    const gltf = [_][]const u8{ "box.glb", "box.gltf" };
+    try testing.expect(try findImageOutputCollision(a, &gltf, "out") == null);
+    const mixed = [_][]const u8{ "box.glb", "atlas.png", "box.gltf" };
+    try testing.expect(try findImageOutputCollision(a, &mixed, "out") == null);
+
+    // Case-variant stems collide only on case-insensitive filesystems.
+    const case_variant = [_][]const u8{ "dir1/photo.jpg", "dir2/PHOTO.JPG" };
+    if (builtin.os.tag == .macos or builtin.os.tag == .windows) {
+        try testing.expect(try findImageOutputCollision(a, &case_variant, "out") != null);
+    } else {
+        try testing.expect(try findImageOutputCollision(a, &case_variant, "out") == null);
+    }
 }
 
 test "single report carries secs, total_secs and always texture_images" {
