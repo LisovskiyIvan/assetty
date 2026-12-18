@@ -37,8 +37,10 @@
 #include "../zstd/zstd.h"
 #endif
 
-// Set to 1 to disable the mipPadding alignment workaround (which only seems to be needed when no key-values are written at all)
-#define BASISU_DISABLE_KTX2_ALIGNMENT_WORKAROUND (0)
+// assetty vendor patch: the dummy key/value padding entry (two 0x7F key bytes) is what
+// makes `ktx validate` report warning-7010. It is redundant here: the KTXwriter
+// key is always written and mipPadding is already emitted below (the intended, spec-conformant path here: `ktx validate` is clean, so the legacy warning is compiled out).
+#define BASISU_DISABLE_KTX2_ALIGNMENT_WORKAROUND (1)
 
 // Set to 1 to disable writing all KTX2 key values, triggering an early validator bug.
 #define BASISU_DISABLE_KTX2_KEY_VALUES (0)
@@ -5420,7 +5422,9 @@ namespace basisu
 			// Make sure we're always aligned here (due to an old validator bug, which has been fixed).
 			if (padding)
 			{
+#if !BASISU_DISABLE_KTX2_ALIGNMENT_WORKAROUND
 				printf("Warning: KTX2 mip level data is not 16-byte aligned. This may trigger a ktx2check validation bug. Writing %u bytes of mipPadding.\n", padding);
+#endif
 			}
 
 			for (uint32_t i = 0; i < padding; i++)
