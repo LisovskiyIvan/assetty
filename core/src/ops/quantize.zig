@@ -1513,7 +1513,7 @@ pub fn compressViews(a: std.mem.Allocator, data: *c.cgltf_data, res: *Result, op
     }
 }
 
-/// append `name` to extensions_used (required=true) or extensions_required;
+/// append `name` to extensions_required (required=true) or extensions_used;
 /// strings and the grown array are cgltf-memory owned (cgltf_free frees them).
 /// Shared with the `compress` step (ops/compress.zig).
 pub fn ensureExtension(data: *c.cgltf_data, name: []const u8, required: bool) !void {

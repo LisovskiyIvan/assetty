@@ -2513,6 +2513,51 @@ test "glb writer: external buffers are inlined, missing payload is refused" {
     try std.testing.expect(std.mem.indexOf(u8, out2, "\"bufferViews\"") != null);
 }
 
+test "glb writer: KHR_texture_basisu texture has no plain source" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Texture arrives with only the extension source; no scene/material
+    // anchors means the writer keeps every pool entry.
+    const js = try std.fmt.allocPrint(a, "{{\"asset\":{{\"version\":\"2.0\"}},\"extensionsUsed\":[\"KHR_texture_basisu\"],\"extensionsRequired\":[\"KHR_texture_basisu\"],\"scene\":0,\"scenes\":[{{\"nodes\":[0]}}],\"nodes\":[{{\"mesh\":0}}],\"meshes\":[{{\"primitives\":[{{\"material\":0}}]}}],\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}}}}}}],\"images\":[{{\"name\":\"ktx2\",\"bufferView\":0,\"mimeType\":\"image/png\"}}],\"textures\":[{{\"extensions\":{{\"KHR_texture_basisu\":{{\"source\":0}}}}}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":4}}],\"buffers\":[{{\"byteLength\":4}}]}}", .{});
+    const json_padded = std.mem.alignForward(usize, js.len, 4);
+    const glb = try a.alloc(u8, 12 + 8 + json_padded + 8 + 4);
+    @memset(glb, 0);
+    std.mem.writeInt(u32, glb[0..4], 0x46546C67, .little);
+    std.mem.writeInt(u32, glb[4..8], 2, .little);
+    std.mem.writeInt(u32, glb[8..12], @intCast(glb.len), .little);
+    std.mem.writeInt(u32, glb[12..16], @intCast(json_padded), .little);
+    std.mem.writeInt(u32, glb[16..20], 0x4E4F534A, .little);
+    @memset(glb[20 .. 20 + json_padded], ' ');
+    @memcpy(glb[20 .. 20 + js.len], js);
+    const bin_hdr = 20 + json_padded;
+    std.mem.writeInt(u32, glb[bin_hdr..][0..4], 4, .little);
+    std.mem.writeInt(u32, glb[bin_hdr + 4 ..][0..4], 0x004E4942, .little);
+    @memcpy(glb[bin_hdr + 8 ..][0..4], &[_]u8{ 1, 2, 3, 4 });
+
+    var p = try parseBytes(std.testing.allocator, glb);
+    defer p.deinit();
+    try std.testing.expectEqual(@as(usize, 1), p.data.textures_count);
+    const t = &geom.sl(c.cgltf_texture, p.data.textures, p.data.textures_count)[0];
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(t.image));
+    try std.testing.expect(t.has_basisu != 0);
+    const imgs = geom.sl(c.cgltf_image, p.data.images, p.data.images_count);
+    try std.testing.expectEqual(@intFromPtr(&imgs[0]), @intFromPtr(t.basisu_image));
+
+    const out = try serialize(a, p.data, glb);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"KHR_texture_basisu\":{\"source\":0}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"extensionsUsed\":[\"KHR_texture_basisu\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"extensionsRequired\":[\"KHR_texture_basisu\"]") != null);
+
+    // The emitted texture still has no top-level source (round-trips clean).
+    var again = try parseBytes(std.testing.allocator, out);
+    defer again.deinit();
+    const t2 = &geom.sl(c.cgltf_texture, again.data.textures, again.data.textures_count)[0];
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(t2.image));
+    try std.testing.expect(t2.has_basisu != 0);
+}
+
 test {
     _ = @import("../golden.zig");
 }

@@ -726,11 +726,25 @@ fn isNormalName(name: [*c]const u8) bool {
     return isNormalText(std.mem.span(n));
 }
 
+/// Colour space from the material slots referencing an image: baseColor and
+/// emissive are sRGB, metallicRoughness/normal/occlusion are linear. A shared
+/// image with any colour slot wins; no core slot (extension-only bindings)
+/// leaves the name guess in charge.
+fn slotSrgb(slots: u8) ?bool {
+    const bit: u8 = 1;
+    if (slots & (bit << @backingInt(model.ImageSlot.base_color)) != 0 or
+        slots & (bit << @backingInt(model.ImageSlot.emissive)) != 0) return true;
+    if (slots & (bit << @backingInt(model.ImageSlot.metallic_roughness)) != 0 or
+        slots & (bit << @backingInt(model.ImageSlot.normal)) != 0 or
+        slots & (bit << @backingInt(model.ImageSlot.occlusion)) != 0) return false;
+    return null;
+}
+
 /// Basisu options from the resolved effective params, shared by the sequential
 /// textures path, the parallel worker path and the standalone-image path.
 /// Downscaling to `max_size` happens before the encode, so the encoder's own
 /// `max_size` stays 0 (`auto_normal` is the name-based normal-map guess).
-fn encodeOpts(eff: EffectiveTex, target: preset.Target, auto_normal: bool, renormalize: bool, srgb_override: ?bool) encode_ktx.Options {
+fn encodeOpts(eff: EffectiveTex, target: preset.Target, auto_normal: bool, slot_srgb: ?bool, renormalize: bool, srgb_override: ?bool) encode_ktx.Options {
     const eff_normal: bool = eff.normal_map orelse auto_normal;
     return .{
         .mode = modeForFormat(eff.format, target),
@@ -739,7 +753,7 @@ fn encodeOpts(eff: EffectiveTex, target: preset.Target, auto_normal: bool, renor
         .normal_map = if (eff.normal_map) |o| o else (auto_normal and renormalize),
         .generate_mips = eff.generate_mips,
         .max_size = 0, // already downscaled by the caller
-        .srgb = eff.srgb orelse srgb_override orelse !eff_normal,
+        .srgb = eff.srgb orelse srgb_override orelse slot_srgb orelse !eff_normal,
         .supercompression = eff.supercompression,
     };
 }
@@ -1042,7 +1056,7 @@ pub fn encodeStandaloneImage(
 
     // `encode` already parses its own header; its `mip_levels` is the header's
     // level count, and BasisU KTX2 carries vkFormat=0 with the DFD model below.
-    const out = try encode_ktx.encode(a, px, w, h, encodeOpts(eff, target, auto_normal, tex.normal_maps_renormalize, overrides.srgb));
+    const out = try encode_ktx.encode(a, px, w, h, encodeOpts(eff, target, auto_normal, null, tex.normal_maps_renormalize, overrides.srgb));
     return .{
         .ktx2 = out.ktx2,
         .src_width = dec.width,
@@ -1144,10 +1158,29 @@ fn encodeTexturesWith(
     try gb.finish();
 
     const views = geom.sl(c.cgltf_buffer_view, loaded.cdata.buffer_views, loaded.cdata.buffer_views_count);
+    var applied = false;
     for (pending.items) |pd| {
         pd.img.*.buffer_view = @ptrCast(&views[pd.view_idx]);
         clearCStr(loaded.cdata, &pd.img.*.uri); // bufferView replaces the uri
         setMimeKtx2(loaded.cdata, pd.img);
+        // KTX2 is only reachable through KHR_texture_basisu: drop the plain
+        // source and any WebP alternative (the latter must never point at a
+        // KTX2 image). No fallback source remains, so the extension is required.
+        for (geom.sl(c.cgltf_texture, loaded.cdata.textures, loaded.cdata.textures_count)) |*t| {
+            if (t.image != pd.img) continue;
+            t.image = null;
+            if (t.has_basisu == 0) {
+                t.has_basisu = 1;
+                t.basisu_image = pd.img;
+            }
+            t.has_webp = 0;
+            t.webp_image = null;
+        }
+        applied = true;
+    }
+    if (applied) {
+        try quantize.ensureExtension(loaded.cdata, "KHR_texture_basisu", false);
+        try quantize.ensureExtension(loaded.cdata, "KHR_texture_basisu", true);
     }
     _ = formats; // format label comes from the written file's header via stats
     return res;
@@ -1242,6 +1275,7 @@ fn encodeImagesSequential(
         defer dec.deinit(a);
 
         const auto_normal = isNormalName(im.name);
+        const slots: u8 = if (idx < asset_images.len) asset_images[idx].slots else 0;
         const eff_normal: bool = eff.normal_map orelse auto_normal;
         var px = dec.pixels;
         var w = dec.width;
@@ -1253,7 +1287,7 @@ fn encodeImagesSequential(
             h = fit.h;
         }
 
-        const out = encode_ktx.encode(a, px, w, h, encodeOpts(eff, target, auto_normal, p.normal_maps_renormalize, null)) catch {
+        const out = encode_ktx.encode(a, px, w, h, encodeOpts(eff, target, auto_normal, slotSrgb(slots), p.normal_maps_renormalize, null)) catch {
             res.skipped += 1;
             try appendDetail(a, details, index, im.name, true, "as-is");
             done += 1;
@@ -1307,6 +1341,7 @@ fn encodeImagesParallel(
         const is_ktx2 = assetIsKtx2(asset_images, i);
         if (is_ktx2 and !p.reencode_ktx2) continue; // legacy: KTX2 sources skipped
         const auto_normal = isNormalName(im.name);
+        const img_slots: u8 = if (i < asset_images.len) asset_images[i].slots else 0;
         const eff_normal: bool = eff.normal_map orelse auto_normal;
         slots[i] = .{ .job = jobs.items.len };
         try jobs.append(a, .{
@@ -1314,7 +1349,7 @@ fn encodeImagesParallel(
             .is_ktx2 = is_ktx2,
             .reencode = p.reencode_ktx2,
             .max_size = eff.max_size,
-            .opts = encodeOpts(eff, target, auto_normal, p.normal_maps_renormalize, null),
+            .opts = encodeOpts(eff, target, auto_normal, slotSrgb(img_slots), p.normal_maps_renormalize, null),
             .normal = eff_normal,
         });
     }
@@ -1735,6 +1770,39 @@ fn testGlbWithNamedImages(a: std.mem.Allocator, pngs: []const []const u8, names:
         const dst = out[bin_hdr + 8 + offs[i] ..][0..png.len];
         @memcpy(dst, png);
     }
+    return out;
+}
+
+/// Minimal GLB with one PNG bound to `slot_key` on a material (no geometry).
+/// `baseColorTexture`/`metallicRoughnessTexture` live in pbrMetallicRoughness.
+fn testGlbWithMaterialSlot(a: std.mem.Allocator, png: []const u8, slot_key: []const u8) ![]u8 {
+    const bin_padded = std.mem.alignForward(usize, png.len, 4);
+    const pbr = std.mem.eql(u8, slot_key, "baseColorTexture") or
+        std.mem.eql(u8, slot_key, "metallicRoughnessTexture");
+    const binding = if (pbr)
+        try std.fmt.allocPrint(a, "\"pbrMetallicRoughness\":{{\"{s}\":{{\"index\":0}}}}", .{slot_key})
+    else
+        try std.fmt.allocPrint(a, "\"{s}\":{{\"index\":0}}", .{slot_key});
+    const js = try std.fmt.allocPrint(
+        a,
+        "{{\"asset\":{{\"version\":\"2.0\"}},\"images\":[{{\"name\":\"material_tex\",\"bufferView\":0,\"mimeType\":\"image/png\"}}],\"textures\":[{{\"source\":0}}],\"materials\":[{{{s}}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":{d}}}],\"buffers\":[{{\"byteLength\":{d}}}]}}",
+        .{ binding, png.len, bin_padded },
+    );
+
+    const json_padded = std.mem.alignForward(usize, js.len, 4);
+    const out = try a.alloc(u8, 12 + 8 + json_padded + 8 + bin_padded);
+    @memset(out, 0);
+    std.mem.writeInt(u32, out[0..4], 0x46546C67, .little); // "glTF"
+    std.mem.writeInt(u32, out[4..8], 2, .little);
+    std.mem.writeInt(u32, out[8..12], @intCast(out.len), .little);
+    std.mem.writeInt(u32, out[12..16], @intCast(json_padded), .little);
+    std.mem.writeInt(u32, out[16..20], 0x4E4F534A, .little); // "JSON"
+    @memset(out[20 .. 20 + json_padded], ' ');
+    @memcpy(out[20 .. 20 + js.len], js);
+    const bin_hdr = 20 + json_padded;
+    std.mem.writeInt(u32, out[bin_hdr..][0..4], @intCast(bin_padded), .little);
+    std.mem.writeInt(u32, out[bin_hdr + 4 ..][0..4], 0x004E4942, .little); // "BIN"
+    @memcpy(out[bin_hdr + 8 ..][0..png.len], png);
     return out;
 }
 
@@ -2427,6 +2495,109 @@ test "standalone image overrides replace the filename colour-space guess" {
     try testing.expect(ruled.normal);
     // The rule's normal_map also wins inside basisu: linear DFD transfer.
     try testing.expectEqual(@as(u8, 1), dfdTransfer(ruled.ktx2));
+}
+
+test "slotSrgb: core slots decide colour space, a colour slot wins when shared" {
+    const bit = @as(u8, 1);
+    try testing.expectEqual(@as(?bool, true), slotSrgb(bit << @backingInt(model.ImageSlot.base_color)));
+    try testing.expectEqual(@as(?bool, true), slotSrgb(bit << @backingInt(model.ImageSlot.emissive)));
+    try testing.expectEqual(@as(?bool, false), slotSrgb(bit << @backingInt(model.ImageSlot.metallic_roughness)));
+    try testing.expectEqual(@as(?bool, false), slotSrgb(bit << @backingInt(model.ImageSlot.normal)));
+    try testing.expectEqual(@as(?bool, false), slotSrgb(bit << @backingInt(model.ImageSlot.occlusion)));
+    const shared = (bit << @backingInt(model.ImageSlot.metallic_roughness)) |
+        (bit << @backingInt(model.ImageSlot.base_color));
+    try testing.expectEqual(@as(?bool, true), slotSrgb(shared));
+    try testing.expectEqual(@as(?bool, null), slotSrgb(0));
+}
+
+test "encodeOpts: material slot sets sRGB, explicit values still win" {
+    const eff: EffectiveTex = .{
+        .format = .etc1s,
+        .quality = 128,
+        .max_size = 0,
+        .generate_mips = false,
+        .supercompression = .none,
+        .rdo_lambda = 1.0,
+    };
+    try testing.expect(!encodeOpts(eff, .web, false, false, false, null).srgb);
+    try testing.expect(encodeOpts(eff, .web, false, true, false, null).srgb);
+    // No core slot: fall back to the name guess (`!auto_normal`).
+    try testing.expect(!encodeOpts(eff, .web, true, null, false, null).srgb);
+    try testing.expect(encodeOpts(eff, .web, false, null, false, null).srgb);
+    // Explicit rule srgb beats the slot; CLI override beats the name guess.
+    var ruled = eff;
+    ruled.srgb = false;
+    try testing.expect(!encodeOpts(ruled, .web, false, true, false, null).srgb);
+    try testing.expect(!encodeOpts(eff, .web, true, true, false, false).srgb);
+}
+
+test "textures: converted image moves to KHR_texture_basisu and declares it" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const px = try testGradient(a, 8, 8, 7);
+    const png = try decode.encodePngRgba(a, px, 8, 8);
+    const in_path = ".zig-cache/pipeline_runner_tex_basisu.glb";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = in_path, .data = try testGlbWithMaterialSlot(a, png, "baseColorTexture") });
+    defer std.Io.Dir.cwd().deleteFile(io, in_path) catch {};
+
+    var loaded = try parse.loadFile(io, a, in_path);
+    defer loaded.deinit();
+    const res = try encodeTexturesWith(a, loaded, .{ .quality = 64, .generate_mips = false }, .web, 1, null);
+    try testing.expectEqual(@as(u32, 1), res.encoded);
+
+    const images = geom.sl(c.cgltf_image, loaded.cdata.images, loaded.cdata.images_count);
+    const textures = geom.sl(c.cgltf_texture, loaded.cdata.textures, loaded.cdata.textures_count);
+    try testing.expectEqual(@as(usize, 1), textures.len);
+    const t = &textures[0];
+    try testing.expectEqual(@as(usize, 0), @intFromPtr(t.image));
+    try testing.expectEqual(@as(c.cgltf_bool, 1), t.has_basisu);
+    try testing.expectEqual(@intFromPtr(&images[0]), @intFromPtr(t.basisu_image));
+    try testing.expectEqual(@as(c.cgltf_bool, 0), t.has_webp);
+    try testing.expectEqual(@as(usize, 0), @intFromPtr(t.webp_image));
+
+    var used: usize = 0;
+    for (loaded.cdata.extensions_used[0..loaded.cdata.extensions_used_count]) |e| {
+        if (std.mem.eql(u8, std.mem.span(e), "KHR_texture_basisu")) used += 1;
+    }
+    var req: usize = 0;
+    for (loaded.cdata.extensions_required[0..loaded.cdata.extensions_required_count]) |e| {
+        if (std.mem.eql(u8, std.mem.span(e), "KHR_texture_basisu")) req += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), used);
+    try testing.expectEqual(@as(usize, 1), req);
+}
+
+test "textures: material slot sets KTX2 DFD transfer" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const px = try testGradient(a, 8, 8, 11);
+    const png = try decode.encodePngRgba(a, px, 8, 8);
+    const cases = [_]struct { slot: []const u8, transfer: u8 }{
+        .{ .slot = "baseColorTexture", .transfer = 2 },
+        .{ .slot = "metallicRoughnessTexture", .transfer = 1 },
+        .{ .slot = "occlusionTexture", .transfer = 1 },
+        .{ .slot = "normalTexture", .transfer = 1 },
+        .{ .slot = "emissiveTexture", .transfer = 2 },
+    };
+    for (cases, 0..) |tc, i| {
+        const in_path = try std.fmt.allocPrint(a, ".zig-cache/pipeline_runner_tex_slot{d}.glb", .{i});
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = in_path, .data = try testGlbWithMaterialSlot(a, png, tc.slot) });
+        defer std.Io.Dir.cwd().deleteFile(io, in_path) catch {};
+
+        var loaded = try parse.loadFile(io, a, in_path);
+        defer loaded.deinit();
+        const res = try encodeTexturesWith(a, loaded, .{ .quality = 64, .generate_mips = false }, .web, 1, null);
+        try testing.expectEqual(@as(u32, 1), res.encoded);
+        const images = geom.sl(c.cgltf_image, loaded.cdata.images, loaded.cdata.images_count);
+        const view: *const c.cgltf_buffer_view = @ptrCast(images[0].buffer_view.?);
+        try testing.expectEqual(tc.transfer, dfdTransfer(geom.viewData(view).?));
+    }
 }
 
 test "runImage writes KTX2 and reports one textures step with image stats" {
