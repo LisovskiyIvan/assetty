@@ -62,6 +62,12 @@ import {
 
 RegisterGLTF2Loader();
 
+// Internal Babylon flag routes glTF images through createImageBitmap (worker
+// decode); for tiny models the bitmap setup costs more than it saves.
+const IMAGE_BITMAP_MIN_BYTES = 2 * 1024 * 1024;
+/** Large loads in flight; the shared engine's bitmap flag follows this count. */
+let largeBitmapLoads = 0;
+
 /** glTF container extension the viewer feeds to Babylon's SceneLoader. */
 export type ModelExt = ".glb" | ".gltf";
 
@@ -372,6 +378,10 @@ export class ViewerScene {
     this.clearScene();
     SceneLoader.ShowLoadingScreen = false;
     this.onProgress?.("parsing model…");
+    const big = bytes.byteLength >= IMAGE_BITMAP_MIN_BYTES;
+    if (big && largeBitmapLoads++ === 0) {
+      this.engine._features.forceBitmapOverHTMLImageElement = true;
+    }
     try {
       // Babylon treats an ArrayBufferView as GLB binary no matter the
       // pluginExtension, so a text .gltf goes in as a data: string (its
@@ -397,6 +407,9 @@ export class ViewerScene {
       this.pause();
       this.resume();
     } finally {
+      if (big && --largeBitmapLoads === 0) {
+        this.engine._features.forceBitmapOverHTMLImageElement = false;
+      }
       // A throw must not leave the spinner + dark pane stuck on.
       this.onProgress?.(null);
       this.requestRender(30);
