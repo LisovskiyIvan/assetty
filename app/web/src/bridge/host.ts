@@ -118,12 +118,12 @@ export function findNative(): NativeBackend | null {
   return null;
 }
 
-/** Host call with tolerant JSON parsing and `{ error }` payload surfacing. */
-export async function rawCall(
+/** One host call surfaces `{ error }` replies and hands back both reply forms. */
+async function rawCallReply(
   native: NativeBackend,
   method: string,
   args: unknown[],
-): Promise<unknown> {
+): Promise<{ raw: unknown; parsed: unknown }> {
   if (!native.methods.includes(method)) throw new Error(`backend has no ${method}()`);
   const result = await native.call(method, args);
   const parsed = parseMaybeJson(result);
@@ -131,5 +131,26 @@ export async function rawCall(
     const message = parsed.error;
     if (typeof message === "string" && message.trim()) throw new Error(message);
   }
-  return result;
+  return { raw: result, parsed };
+}
+
+/** Host call with tolerant JSON parsing and `{ error }` payload surfacing. */
+export async function rawCall(
+  native: NativeBackend,
+  method: string,
+  args: unknown[],
+): Promise<unknown> {
+  return (await rawCallReply(native, method, args)).raw;
+}
+
+/**
+ * Same as `rawCall` but returns the parsed payload: multi-megabyte replies are
+ * parsed once.
+ */
+export async function rawCallParsed(
+  native: NativeBackend,
+  method: string,
+  args: unknown[],
+): Promise<unknown> {
+  return (await rawCallReply(native, method, args)).parsed;
 }

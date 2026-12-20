@@ -8,7 +8,7 @@ import * as demo from "../demo";
 import { isMissingMethodError, notify } from "../notify";
 import { t } from "../i18n";
 import { toast } from "../ui";
-import { findNative, rawCall } from "./host";
+import { findNative, rawCall, rawCallParsed } from "./host";
 import {
   asRecord,
   cleanEncodeArgs,
@@ -85,6 +85,12 @@ export class Bridge {
     return rawCall(this.native, method, args);
   }
 
+  /** Like `raw`, but keeps the parsed reply so large payloads parse once. */
+  private async rawParsed(method: string, args: unknown[]): Promise<unknown> {
+    if (!this.native) throw new Error("no nanoui backend");
+    return rawCallParsed(this.native, method, args);
+  }
+
   /**
    * Invokes an update binding and resolves with the same canonical payload the
    * synchronous host used to return. On a started-ack host the subscription is
@@ -153,7 +159,7 @@ export class Bridge {
 
   async loadBytes(path: string): Promise<string> {
     if (!this.live) return "";
-    const res = parseMaybeJson(await this.raw("loadBytes", [path]));
+    const res = await this.rawParsed("loadBytes", [path]);
     if (typeof res === "string") return res;
     const obj = asRecord(res);
     return String(obj.b64 ?? obj.base64 ?? obj.data ?? "");
@@ -687,28 +693,32 @@ function normalizePresetEntry(value: unknown): PresetEntry | null {
 }
 
 /**
- * Base64 model bytes → Uint8Array. Validates the charset up front (atob
- * silently drops some bad input), surfaces decode failures as Errors, and
- * copies out in 4 KB chunks to keep long per-char loops interruptible.
+ * Base64 model bytes → Uint8Array. Checks the length up front; `fromBase64`
+ * rejects bad input itself, and the atob fallback (which skips some bad
+ * characters) is checked by decoded length. Copies out in 4 KB chunks to keep
+ * long per-char loops interruptible.
  */
 export function b64ToBytes(b64: string): Uint8Array {
-  const clean = b64.replace(/\s+/g, "");
-  if (clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) {
-    throw new Error(`b64ToBytes: invalid base64 (length ${clean.length})`);
+  if (b64.length % 4 !== 0) {
+    throw new Error(`b64ToBytes: invalid base64 (length ${b64.length})`);
   }
   const fromBase64 = (Uint8Array as unknown as { fromBase64?: (alphabet: string) => Uint8Array })
     .fromBase64;
   if (typeof fromBase64 === "function") {
     try {
-      return fromBase64.call(Uint8Array, clean);
+      return fromBase64.call(Uint8Array, b64);
     } catch {
       // Fall through to the atob path below.
     }
   }
   let bin: string;
   try {
-    bin = atob(clean);
+    bin = atob(b64);
   } catch {
+    throw new Error("b64ToBytes: invalid base64 payload");
+  }
+  const pad = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
+  if (bin.length !== (b64.length / 4) * 3 - pad) {
     throw new Error("b64ToBytes: invalid base64 payload");
   }
   const out = new Uint8Array(bin.length);
