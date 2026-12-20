@@ -142,11 +142,13 @@ pub const TextureParams = struct {
     format: TextureFormat = .auto,
     /// Encoder quality knob, 0..255 (ETC1S/generic use it directly).
     quality: u8 = 128,
-    /// Rate-distortion trade-off for ETC1S/UASTC; higher = smaller, worse.
-    /// Measured on BoomBox (BC7/UASTC q255, desktop): 0.5 vs 1.0 encode to
-    /// byte-identical outputs with wall time inside run-to-run noise, so the
-    /// desktop preset ships 0.5 (lighter RDO, same bytes). The 1.0 struct
-    /// default is kept so presets that omit the field stay byte-identical.
+    /// Rate-distortion trade-off for UASTC + zstd supercompression only;
+    /// higher = smaller compressed file, worse. UASTC is fixed-rate, so RDO
+    /// just makes the payload more compressible: with `none` it is forced to
+    /// 0 at encode time; ETC1S is unaffected. Measured on BoomBox
+    /// (BC7/UASTC q255, desktop): 0.5 vs 1.0 encode to byte-identical
+    /// outputs with wall time inside run-to-run noise, so the desktop preset
+    /// ships 0.5. The 1.0 struct default keeps presets that omit it unchanged.
     rdo_lambda: f32 = 1.0,
     /// Re-normalize normal maps after compression.
     normal_maps_renormalize: bool = true,

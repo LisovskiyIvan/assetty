@@ -746,10 +746,14 @@ fn slotSrgb(slots: u8) ?bool {
 /// `max_size` stays 0 (`auto_normal` is the name-based normal-map guess).
 fn encodeOpts(eff: EffectiveTex, target: preset.Target, auto_normal: bool, slot_srgb: ?bool, renormalize: bool, srgb_override: ?bool) encode_ktx.Options {
     const eff_normal: bool = eff.normal_map orelse auto_normal;
+    const mode = modeForFormat(eff.format, target);
+    // UASTC is fixed-rate: RDO only makes the payload more compressible.
+    // Without zstd it triples encode time for zero size change, so skip it.
+    const rdo: f32 = if (mode == .uastc and eff.supercompression != .zstd) 0 else eff.rdo_lambda;
     return .{
-        .mode = modeForFormat(eff.format, target),
+        .mode = mode,
         .quality = eff.quality,
-        .rdo_lambda = eff.rdo_lambda,
+        .rdo_lambda = rdo,
         .normal_map = if (eff.normal_map) |o| o else (auto_normal and renormalize),
         .generate_mips = eff.generate_mips,
         .max_size = 0, // already downscaled by the caller
@@ -869,10 +873,13 @@ fn envInnerOverride() ?usize {
 /// went 898 MB MaxRSS at 4 outer workers -> ~604 MB at 2, ~538 MB at 1, so
 /// each concurrent 16 MiB-RGBA encode holds ~90-150 MiB in flight (decoded
 /// RGBA + mip pyramid + KTX2 copy + basisu scratch); 8x the RGBA size covers
-/// it with headroom. At 320 MiB a 16 MiB-max-RGBA model gets 2 workers
-/// (~600 MB peak, +14% wall vs 4 workers); a lone 4096px image (64 MiB RGBA)
-/// gets floor(320/512) = 1 worker. Override with ASSETTY_TEX_BUDGET_MB.
-pub const tex_budget_default_mib: usize = 320;
+/// it with headroom. Measured on 16-core x86: the 320 MiB default clamped a
+/// 6x2048px model to 2 workers and cost 1.36-1.60x wall on the web preset
+/// and 1.23x on desktop vs the 4-worker cap. At 1280 MiB such a model reaches
+/// 4 workers (~500 MB peak RSS; cap still 4), while a lone 4096px image
+/// (64 MiB RGBA) gets floor(1280/512) = 2 workers. Override with
+/// ASSETTY_TEX_BUDGET_MB.
+pub const tex_budget_default_mib: usize = 1280;
 
 /// Estimated in-flight bytes per byte of decoded RGBA for one encode worker.
 pub const tex_bytes_per_rgba_byte: usize = 8;
@@ -1951,16 +1958,20 @@ test "textures overrides: resolve order and matching" {
 
 test "budgetWorkers clamps outer workers to the byte budget" {
     const mib: usize = 1024 * 1024;
+    try testing.expectEqual(@as(usize, 1280), tex_budget_default_mib);
     // Unknown dims: no estimate, default cap.
-    try testing.expectEqual(max_parallel_encodes, budgetWorkers(0, 320 * mib));
-    // 16 MiB RGBA (2048px): est 128 MiB/worker.
+    try testing.expectEqual(max_parallel_encodes, budgetWorkers(0, tex_budget_default_mib * mib));
+    // 16 MiB RGBA (2048px): est 128 MiB/worker; 320 MiB still clamps to 2.
     try testing.expectEqual(@as(usize, 2), budgetWorkers(16 * mib, 320 * mib));
+    try testing.expectEqual(@as(usize, 4), budgetWorkers(16 * mib, tex_budget_default_mib * mib));
     try testing.expectEqual(@as(usize, 4), budgetWorkers(16 * mib, 8 * 1024 * mib));
-    // 64 MiB RGBA (4096px): est 512 MiB > budget -> single worker, never 0.
+    // 64 MiB RGBA (4096px): est 512 MiB/worker -> 2 at the default, 1 at
+    // smaller budgets, never 0.
+    try testing.expectEqual(@as(usize, 2), budgetWorkers(64 * mib, tex_budget_default_mib * mib));
     try testing.expectEqual(@as(usize, 1), budgetWorkers(64 * mib, 320 * mib));
     try testing.expectEqual(@as(usize, 1), budgetWorkers(64 * mib, 1 * mib));
     // Tiny images never exceed the default cap.
-    try testing.expectEqual(max_parallel_encodes, budgetWorkers(64 * 1024, 320 * mib));
+    try testing.expectEqual(max_parallel_encodes, budgetWorkers(64 * 1024, tex_budget_default_mib * mib));
 
     // maxRgbaBytes: largest w*h*4 with known dims, 0 when all unknown.
     const no_dims = [_]model.Image{ .{}, .{} };
@@ -2495,6 +2506,35 @@ test "standalone image overrides replace the filename colour-space guess" {
     try testing.expect(ruled.normal);
     // The rule's normal_map also wins inside basisu: linear DFD transfer.
     try testing.expectEqual(@as(u8, 1), dfdTransfer(ruled.ktx2));
+}
+
+test "encodeOpts: UASTC RDO only with zstd supercompression" {
+    const uastc: EffectiveTex = .{
+        .format = .uastc,
+        .quality = 255,
+        .max_size = 0,
+        .generate_mips = true,
+        .supercompression = .none,
+        .rdo_lambda = 0.5,
+    };
+    // UASTC without zstd: no size payoff, so RDO is off.
+    try testing.expectEqual(@as(f32, 0), encodeOpts(uastc, .desktop, false, null, false, null).rdo_lambda);
+    // UASTC + zstd keeps the requested lambda.
+    var zstd = uastc;
+    zstd.supercompression = .zstd;
+    try testing.expectEqual(@as(f32, 0.5), encodeOpts(zstd, .desktop, false, null, false, null).rdo_lambda);
+    // ETC1S is unaffected either way (RDO is not applied there anyway).
+    const etc1s: EffectiveTex = .{
+        .format = .etc1s,
+        .quality = 128,
+        .max_size = 0,
+        .generate_mips = true,
+        .supercompression = .none,
+        .rdo_lambda = 0.5,
+    };
+    try testing.expectEqual(@as(f32, 0.5), encodeOpts(etc1s, .web, false, null, false, null).rdo_lambda);
+    zstd.format = .etc1s;
+    try testing.expectEqual(@as(f32, 0.5), encodeOpts(zstd, .web, false, null, false, null).rdo_lambda);
 }
 
 test "slotSrgb: core slots decide colour space, a colour slot wins when shared" {
